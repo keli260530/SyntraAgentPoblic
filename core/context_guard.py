@@ -67,6 +67,119 @@ class ContextGuard:
             pass
         return 999.0
 
+    @staticmethod
+    def _get_monitor_rect_for_window(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+        """取得目標視窗所屬螢幕（支援主螢幕與任意正負座標副螢幕）的實體矩形。"""
+        if not hwnd:
+            return None
+        try:
+            class _MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            MONITOR_DEFAULTTONEAREST = 2
+            hmon = ctypes.windll.user32.MonitorFromWindow(int(hwnd), MONITOR_DEFAULTTONEAREST)
+            if not hmon:
+                return None
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r = mi.rcMonitor
+                return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _query_os_notification_state() -> int:
+        """查詢 Windows 原生 SHQueryUserNotificationState：
+        3 = QUNS_RUNNING_D3D_FULL_SCREEN (Direct3D 全螢幕遊戲)
+        4 = QUNS_PRESENTATION_MODE (全螢幕簡報投影)
+        """
+        try:
+            quns = ctypes.c_int(0)
+            if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(quns)) == 0:
+                return int(quns.value)
+        except Exception:
+            pass
+        return 0
+
+    @staticmethod
+    def _is_system_audio_active(threshold: float = 0.005) -> bool:
+        """透過 Windows Core Audio COM (IAudioMeterInformation) 零依賴讀取預設音訊輸出峰值，
+        解決使用者視窗化看長影片手放開超過 120 秒被誤判為閒置的盲點。"""
+        try:
+            import comtypes  # 若無 comtypes 則走下方 ctypes COM vtable
+        except Exception:
+            pass
+        try:
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", ctypes.c_uint32),
+                    ("Data2", ctypes.c_uint16),
+                    ("Data3", ctypes.c_uint16),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+                @classmethod
+                def from_str(cls, s: str) -> "_GUID":
+                    import uuid
+                    u = uuid.UUID(s)
+                    b = u.bytes_le
+                    return cls.from_buffer_copy(b)
+
+            ole32 = ctypes.windll.ole32
+            ole32.CoInitializeEx(None, 0)
+            CLSID_MMDeviceEnumerator = _GUID.from_str("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+            IID_IMMDeviceEnumerator = _GUID.from_str("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+            IID_IAudioMeterInformation = _GUID.from_str("{C02216F6-8C67-4B5B-9D00-D008E73E0064}")
+
+            enum_ptr = ctypes.c_void_p()
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(CLSID_MMDeviceEnumerator), None, 23,
+                ctypes.byref(IID_IMMDeviceEnumerator), ctypes.byref(enum_ptr)
+            )
+            if hr != 0 or not enum_ptr.value:
+                return False
+            try:
+                vtbl = ctypes.cast(ctypes.cast(enum_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                # IMMDeviceEnumerator::GetDefaultAudioEndpoint (index 4): (this, eRender=0, eMultimedia=1, &ppEndpoint)
+                get_ep = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(vtbl[4])
+                dev_ptr = ctypes.c_void_p()
+                if get_ep(enum_ptr, 0, 1, ctypes.byref(dev_ptr)) != 0 or not dev_ptr.value:
+                    return False
+                try:
+                    d_vtbl = ctypes.cast(ctypes.cast(dev_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                    # IMMDevice::Activate (index 3): (this, iid, dwClsCtx, pActivationParams, &ppInterface)
+                    activate = ctypes.WINFUNCTYPE(
+                        ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                    )(d_vtbl[3])
+                    meter_ptr = ctypes.c_void_p()
+                    if activate(dev_ptr, ctypes.byref(IID_IAudioMeterInformation), 23, None, ctypes.byref(meter_ptr)) != 0 or not meter_ptr.value:
+                        return False
+                    try:
+                        m_vtbl = ctypes.cast(ctypes.cast(meter_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                        # IAudioMeterInformation::GetPeakValue (index 3): (this, &pfPeak)
+                        get_peak = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float))(m_vtbl[3])
+                        peak = ctypes.c_float(0.0)
+                        if get_peak(meter_ptr, ctypes.byref(peak)) == 0:
+                            return float(peak.value) > threshold
+                    finally:
+                        ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(
+                            ctypes.cast(ctypes.cast(meter_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))[2]
+                        )(meter_ptr)
+                finally:
+                    ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(d_vtbl[2])(dev_ptr)
+            finally:
+                ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(vtbl[2])(enum_ptr)
+        except Exception:
+            pass
+        return False
+
     def get_foreground_window_info(self) -> Dict[str, Any]:
         """取得目前前景視窗的 HWND、標題、執行檔名稱與是否全螢幕"""
         try:
@@ -83,18 +196,25 @@ class ContextGuard:
                 except Exception:
                     pass
 
-            # 檢查是否全螢幕 (涵蓋整個主螢幕且非桌面 Shell)
+            # 檢查是否全螢幕（支援主螢幕與正負座標多螢幕，透過 MonitorFromWindow 比對所屬螢幕矩形）
             is_fullscreen = False
             try:
                 cls_name = win32gui.GetClassName(hwnd)
-                if cls_name not in ("Progman", "WorkerW", "Shell_TrayWnd"):
+                if cls_name not in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
                     rect = win32gui.GetWindowRect(hwnd)
-                    screen_w = ctypes.windll.user32.GetSystemMetrics(0)
-                    screen_h = ctypes.windll.user32.GetSystemMetrics(1)
                     win_w = rect[2] - rect[0]
                     win_h = rect[3] - rect[1]
-                    if win_w >= screen_w and win_h >= screen_h and rect[0] <= 0 and rect[1] <= 0:
-                        is_fullscreen = True
+                    mon_rect = self._get_monitor_rect_for_window(hwnd)
+                    if mon_rect is not None:
+                        ml, mt, mr, mb = mon_rect
+                        mw, mh = mr - ml, mb - mt
+                        if win_w >= mw - 2 and win_h >= mh - 2 and rect[0] <= ml + 2 and rect[1] <= mt + 2:
+                            is_fullscreen = True
+                    else:
+                        screen_w = ctypes.windll.user32.GetSystemMetrics(0)
+                        screen_h = ctypes.windll.user32.GetSystemMetrics(1)
+                        if win_w >= screen_w and win_h >= screen_h and rect[0] <= 0 and rect[1] <= 0:
+                            is_fullscreen = True
             except Exception:
                 pass
 
@@ -130,30 +250,35 @@ class ContextGuard:
                 "foreground": fg,
             }
 
-        # 1. 偵測遊戲模式
+        # 1. 偵測遊戲模式 / D3D 全螢幕 / 簡報投影模式
+        quns_state = self._query_os_notification_state() if fg.get("hwnd") else 0
         if cfg.get("auto_detect_game", True):
             is_game_proc = any(k in proc_lower or k in title_lower for k in self.GAME_KEYWORDS)
+            is_d3d_or_presentation = quns_state in (3, 4) and proc_lower not in (
+                "chrome", "msedge", "firefox", "brave", "opera", "explorer", "python"
+            )
             is_fullscreen_non_browser = (
                 fg["is_fullscreen"]
                 and proc_lower not in ("chrome", "msedge", "firefox", "brave", "opera", "explorer", "python")
                 and not any(v in proc_lower for v in self.VIDEO_PLAYERS)
             )
-            if is_game_proc or is_fullscreen_non_browser:
+            if is_game_proc or is_fullscreen_non_browser or is_d3d_or_presentation:
                 self._apply_resource_throttle(True)
                 return {
                     "mode": "GAMING",
-                    "label": f"🎮 遊戲免打擾 ({fg['process_name'] or fg['title'][:20]})",
+                    "label": f"🎮 遊戲/簡報免打擾 ({fg['process_name'] or fg['title'][:20]})",
                     "can_use_foreground": False,
-                    "reason": f"偵測到正在執行遊戲或全螢幕程式 ({fg['title'][:30]})，已鎖定背景低耗能模式並改由 Discord 通知",
+                    "reason": f"偵測到正在執行遊戲、全螢幕或簡報程式 ({fg['title'][:30]})，已鎖定背景低耗能模式並改由 Discord 通知",
                     "idle_seconds": round(idle_sec, 1),
                     "foreground": fg,
                 }
 
-        # 2. 偵測看影片模式
+        # 2. 偵測看影片模式（結合真實音訊輸出峰值，視窗化看超過 2 分鐘長片也不誤判閒置）
         if cfg.get("auto_detect_video", True):
             is_video_player = any(v in proc_lower for v in self.VIDEO_PLAYERS)
             is_video_title = any(v in title_lower for v in self.VIDEO_TITLE_KEYWORDS)
-            if is_video_player or (is_video_title and (fg["is_fullscreen"] or idle_sec < 120)):
+            audio_playing = self._is_system_audio_active() if (is_video_title or fg["is_fullscreen"]) and idle_sec >= 120 else False
+            if is_video_player or (is_video_title and (fg["is_fullscreen"] or idle_sec < 120 or audio_playing)):
                 self._apply_resource_throttle(True)
                 return {
                     "mode": "VIDEO",
@@ -164,19 +289,23 @@ class ContextGuard:
                     "foreground": fg,
                 }
 
-        self._apply_resource_throttle(False)
-
-        # 3. 偵測正在做功課 / 主動操作滑鼠鍵盤
+        # 3. 偵測正在操作軟體 / 主動操作滑鼠鍵盤：自動退讓 CPU 優先權確保前景軟體順暢，禁止搶畫面但背景任務照常執行
         wait_threshold = float(cfg.get("user_idle_Wait_seconds", 4.0))
         if cfg.get("protect_homework_focus", True) and idle_sec < wait_threshold:
+            self._apply_resource_throttle(True)
             return {
                 "mode": "HOMEWORK_ACTIVE",
-                "label": f"✍️ 使用者操作中 (閒置 {idle_sec:.1f}s)",
+                "label": f"✍️ 使用者操作中・背景無感執行 (閒置 {idle_sec:.1f}s)",
                 "can_use_foreground": False,
-                "reason": f"你正在操作滑鼠或鍵盤 ({fg['title'][:25]})，Agent 等待閒置滿 {wait_threshold:.0f} 秒後才會進行前景點擊",
+                "reason": (
+                    f"使用者正在操作前景軟體 ({fg['title'][:25]})：嚴禁搶奪焦點、彈出視窗或移動實體滑鼠，"
+                    "請直接改用背景工具（檔案讀寫、背景指令、無障礙 ui_invoke/ui_type、Office COM 或幽靈桌面 ghost_*）繼續完成任務，不可停擺"
+                ),
                 "idle_seconds": round(idle_sec, 1),
                 "foreground": fg,
             }
+
+        self._apply_resource_throttle(False)
 
         return {
             "mode": "NORMAL",

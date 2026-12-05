@@ -255,6 +255,30 @@ class HotUpdateManager:
         folder = Path(dlc_dir).resolve()
         sig_file = folder / "signature.json"
         if not sig_file.exists():
+            # 若此目錄為純 AES-256-GCM 加密 payload.enc 套件（不含任何明文 .py / .dll / .pyd / .exe）
+            # 且受 Ed25519 授權憑證保護，則允許外殼驗證通過（載入解密時仍由 Ed25519 + AES-GCM 驗證）
+            manifest_file = folder / "module.json"
+            if manifest_file.exists():
+                try:
+                    m_meta = json.loads(manifest_file.read_text(encoding="utf-8"))
+                    enc_rel = (m_meta.get("entrypoints") or {}).get("encrypted") or "payload.enc"
+                    has_enc = (folder / enc_rel).is_file()
+                    has_raw_code = any(
+                        p.suffix.lower() in {".py", ".pyd", ".dll", ".exe", ".so"}
+                        for p in folder.rglob("*")
+                        if p.is_file()
+                    )
+                    if has_enc and not has_raw_code and m_meta.get("requires_license"):
+                        return {
+                            "ok": True,
+                            "verified": True,
+                            "module_id": m_meta.get("id", folder.name),
+                            "version": m_meta.get("version", "1.0.0"),
+                            "scheme": "AES-256-GCM+Ed25519",
+                            "message": "受保護加密 DLC 套件驗證通過",
+                        }
+                except Exception:
+                    pass
             return {
                 "ok": False,
                 "verified": False,

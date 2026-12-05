@@ -331,29 +331,64 @@ class AgentTeamExtrasMixin:
         return f"全域：{cur}" if cur else "跟隨全域設定"
 
     def _team_pick_model(self, agent_id: str, global_pos):
-        """畫布卡片上點模型標籤：跳出模型清單直接選。"""
+        """畫布卡片上點模型標籤：跳出尺寸受限、支援模糊搜尋與能力提示的模型選擇彈窗。"""
+        from ui.model_selector_popup import ModelSelectorPopup
+
         slot = self.agent_slots.get(agent_id)
         if slot is None:
             return
         cur = getattr(slot, "model_id", None)
-        menu = QMenu(self)
-        title = menu.addAction(f"「{slot.name}」要用的模型")
-        title.setEnabled(False)
-        menu.addSeparator()
-        acts = {}
-        a = menu.addAction(("✓ " if not cur else "") + "跟隨全域設定")
-        acts[a] = None
-        for full, text in self._team_models():
-            act = menu.addAction(("✓ " if full == cur else "") + text)
-            acts[act] = full
-        if len(acts) == 1:
-            none = menu.addAction("（還沒有可用的模型，請先到 API Key 管理新增）")
-            none.setEnabled(False)
-        chosen = menu.exec_(global_pos)
-        if chosen in acts:
-            self.set_agent_model(agent_id, acts[chosen])
-            if getattr(self, "agent_view_mode", "") == "canvas":
-                self.agent_canvas.update_cards()
+        api_mgr = getattr(self, "api_manager", None)
+        if api_mgr is not None and hasattr(api_mgr, "get_models_catalog"):
+            catalog = api_mgr.get_models_catalog()
+        else:
+            catalog = []
+            for full, text in self._team_models():
+                if full == "auto_router":
+                    continue
+                prov, _, mod = full.partition(":")
+                catalog.append({
+                    "full_id": full,
+                    "provider_id": prov or "provider",
+                    "provider_name": text.split("·")[0].replace("🟢", "").replace("⚪", "").strip() or prov,
+                    "model_id": mod or full,
+                    "display_name": text.replace("🟢 ", "").replace("⚪ ", ""),
+                    "has_key": "⚪" not in text,
+                    "base_url": "",
+                })
+
+        combo = getattr(self, "combo_models", None)
+        cur_global_txt = combo.currentText().split("·")[-1].strip() if combo is not None and combo.count() else "智慧自動路由"
+        self._team_picking_agent_id = agent_id
+
+        popup = getattr(self, "_team_model_popup", None)
+        if popup is None:
+            popup = ModelSelectorPopup(
+                self,
+                title_text="代理專用模型選擇",
+                show_api_settings_button=hasattr(self, "open_api_manager_dialog"),
+            )
+            popup.sig_model_selected.connect(self._on_team_popup_model_selected)
+            if hasattr(self, "open_api_manager_dialog"):
+                popup.sig_open_api_manager.connect(self.open_api_manager_dialog)
+            self._team_model_popup = popup
+
+        popup.lbl_title.setText(f"「{slot.name}」要用的模型")
+        popup.set_catalog(
+            catalog,
+            cur or "__follow_global__",
+            include_auto_router=True,
+            follow_global_label=f"目前全域設定：{cur_global_txt}",
+        )
+        popup.popup_at_global_pos(global_pos)
+
+    def _on_team_popup_model_selected(self, chosen_id: str, _display_name: str = ""):
+        aid = getattr(self, "_team_picking_agent_id", None)
+        if not aid:
+            return
+        self.set_agent_model(aid, None if chosen_id == "__follow_global__" else chosen_id)
+        if getattr(self, "agent_view_mode", "") == "canvas":
+            self.agent_canvas.update_cards()
 
     def _team_model_for_active(self) -> Optional[str]:
         slot = self.agent_slots.get(getattr(self, "active_agent_id", None))

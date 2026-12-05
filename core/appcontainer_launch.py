@@ -1,0 +1,326 @@
+# -*- coding: utf-8 -*-
+"""
+用 Windows AppContainer 真正隔離執行指令（零 VM 開銷）。
+
+原本的沙箱只有 Job Object（限制記憶體／行程數）＋清環境變數，行程仍然是「目前使用者」的一般權限，
+可以讀寫使用者所有檔案、連網路，也能呼叫 DPAPI 解開本機加密的 API Key。
+
+AppContainer 是 Edge／UWP 用的同一套隔離：
+- 預設讀不到使用者資料夾（文件、桌面、AppData、DPAPI 主金鑰都在裡面）→ 解不開加密金鑰。
+- 預設沒有網路能力（沒給 internetClient capability）。
+- 只能讀寫特別授權給它的資料夾（這裡只授權沙箱暫存目錄）。
+
+失敗時回傳 None，讓呼叫端決定要不要退回（沙箱執行器會退到 Low Integrity，再不行就拒絕執行）。
+"""
+from __future__ import annotations
+
+import ctypes
+import subprocess
+import sys
+import threading
+from ctypes import wintypes
+from typing import Dict, Optional, Tuple
+
+PROFILE_NAME = "Syntra.Sandbox"
+last_error = ""   # 最近一次失敗原因（診斷用）
+
+if sys.platform == "win32":
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    _userenv = ctypes.WinDLL("userenv", use_last_error=True)
+    _k32.CreateFileW.restype = wintypes.HANDLE
+    _k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                 wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _k32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                                       ctypes.POINTER(ctypes.c_size_t)]
+    _k32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    _k32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                              ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    _k32.LocalFree.argtypes = [ctypes.c_void_p]
+    _adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    _adv.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+else:  # pragma: no cover
+    _k32 = _adv = _userenv = None
+
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+CREATE_SUSPENDED = 0x00000004
+CREATE_NO_WINDOW = 0x08000000
+CREATE_UNICODE_ENVIRONMENT = 0x00000400
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+STARTF_USESTDHANDLES = 0x00000100
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
+HANDLE_FLAG_INHERIT = 0x00000001
+WAIT_TIMEOUT = 0x00000102
+INFINITE = 0xFFFFFFFF
+
+
+class _SECURITY_CAPABILITIES(ctypes.Structure):
+    _fields_ = [("AppContainerSid", ctypes.c_void_p),
+                ("Capabilities", ctypes.c_void_p),
+                ("CapabilityCount", wintypes.DWORD),
+                ("Reserved", wintypes.DWORD)]
+
+
+class _SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL)]
+
+
+class _STARTUPINFOW(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+                ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+                ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+                ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
+                ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
+
+
+class _STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [("StartupInfo", _STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+
+def _container_sid() -> Tuple[ctypes.c_void_p, str]:
+    """建立（或取得既有的）AppContainer 設定檔，回傳 (PSID, SID 字串)。"""
+    sid = ctypes.c_void_p()
+    _userenv.CreateAppContainerProfile.restype = ctypes.c_long
+    hr = _userenv.CreateAppContainerProfile(
+        ctypes.c_wchar_p(PROFILE_NAME), ctypes.c_wchar_p("Syntra Sandbox"),
+        ctypes.c_wchar_p("Syntra isolated command sandbox"), None, 0, ctypes.byref(sid))
+    if hr != 0:
+        _userenv.DeriveAppContainerSidFromAppContainerName.restype = ctypes.c_long
+        hr2 = _userenv.DeriveAppContainerSidFromAppContainerName(ctypes.c_wchar_p(PROFILE_NAME), ctypes.byref(sid))
+        if hr2 != 0:
+            raise OSError(f"AppContainer 建立失敗 (0x{hr & 0xFFFFFFFF:08X})")
+    s = wintypes.LPWSTR()
+    if not _adv.ConvertSidToStringSidW(sid, ctypes.byref(s)):
+        raise OSError("SID 轉換失敗")
+    try:
+        sid_str = s.value
+    finally:
+        _k32.LocalFree(s)
+    return sid, sid_str
+
+
+def grant_folder(path: str, sid_str: str) -> bool:
+    """授權 AppContainer 讀寫某個資料夾（含子項目）。用 SID 授權，不依賴語系文字。"""
+    try:
+        r = subprocess.run(["icacls", str(path), "/grant", f"*{sid_str}:(OI)(CI)M", "/Q"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+                           creationflags=CREATE_NO_WINDOW)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+SANDBOX_DESKTOP = "SyntraSandbox"
+_ui_ready: Dict[str, bool] = {}
+
+
+def _prepare_ui_objects(sid_str: str) -> Optional[str]:
+    """AppContainer 行程初始化 user32 時需要能開啟視窗站與桌面，否則一啟動就 0xC0000142。
+    做法和 Chromium 一樣：只把「這個沙箱 SID」加進目前視窗站的 ACL（登出即失效），
+    並建立一個沙箱專用的隱藏桌面給它用——沙箱行程看不到、也操作不了使用者的桌面。
+    回傳 lpDesktop 字串（例如 WinSta0 底下的 SyntraSandbox），失敗回傳 None。"""
+    if _ui_ready.get(sid_str):
+        return _ui_ready.get(sid_str + "#desk")  # type: ignore[return-value]
+    try:
+        import win32security
+        import win32service
+        import ntsecuritycon as nsc
+        psid = win32security.ConvertStringSidToSid(sid_str)
+
+        def _add_ace(handle, mask):
+            sd = win32security.GetSecurityInfo(handle, win32security.SE_WINDOW_OBJECT,
+                                               win32security.DACL_SECURITY_INFORMATION)
+            dacl = sd.GetSecurityDescriptorDacl()
+            for i in range(dacl.GetAceCount()):
+                if dacl.GetAce(i)[2] == psid:
+                    return
+            dacl.AddAccessAllowedAce(win32security.ACL_REVISION, mask, psid)
+            win32security.SetSecurityInfo(handle, win32security.SE_WINDOW_OBJECT,
+                                          win32security.DACL_SECURITY_INFORMATION, None, None, dacl, None)
+
+        ws = win32service.GetProcessWindowStation()
+        # WINSTA_ENUMDESKTOPS|READATTRIBUTES|ACCESSGLOBALATOMS|EXITWINDOWS 以外的最小讀取權限 + READ_CONTROL
+        _add_ace(int(ws), 0x0001 | 0x0002 | 0x0020 | 0x0100 | 0x00020000)
+        name_ws = win32service.GetUserObjectInformation(ws, 2)  # UOI_NAME
+        try:
+            desk = win32service.OpenDesktop(SANDBOX_DESKTOP, 0, False, nsc.GENERIC_ALL if hasattr(nsc, "GENERIC_ALL") else 0x10000000)
+        except Exception:
+            desk = win32service.CreateDesktop(SANDBOX_DESKTOP, 0, 0x10000000, None)  # GENERIC_ALL
+        _add_ace(int(desk), 0x000F01FF)  # DESKTOP_ALL_ACCESS（只限這個沙箱桌面）
+        lp = name_ws + "\\" + SANDBOX_DESKTOP
+        _ui_ready[sid_str] = True
+        _ui_ready[sid_str + "#desk"] = lp  # type: ignore[assignment]
+        _ui_ready["_keep_" + sid_str] = desk  # type: ignore[assignment]  # 桌面 handle 要一直留著，關掉桌面就消失
+        return lp
+    except Exception as e:
+        global last_error
+        last_error = f"沙箱桌面準備失敗：{e}"
+        return None
+
+
+def _env_block(env: Dict[str, str]) -> ctypes.Array:
+    items = sorted(env.items(), key=lambda kv: kv[0].upper())
+    s = "".join(f"{k}={v}\0" for k, v in items if k and "=" not in k) + "\0"
+    return ctypes.create_unicode_buffer(s, len(s))
+
+
+def _make_pipe() -> Tuple[int, int]:
+    """回傳 (讀端, 寫端)；只有寫端可繼承給子行程。"""
+    sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
+    r, w = wintypes.HANDLE(), wintypes.HANDLE()
+    if not _k32.CreatePipe(ctypes.byref(r), ctypes.byref(w), ctypes.byref(sa), 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    _k32.SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0)
+    return r.value, w.value
+
+
+def _read_all(handle: int, sink: list) -> None:
+    buf = ctypes.create_string_buffer(65536)
+    n = wintypes.DWORD()
+    total = 0
+    while True:
+        ok = _k32.ReadFile(wintypes.HANDLE(handle), buf, len(buf), ctypes.byref(n), None)
+        if not ok or n.value == 0:
+            break
+        if total < 2_000_000:
+            sink.append(buf.raw[:n.value])
+            total += n.value
+
+
+class _SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+
+_INTERNET_CLIENT_SID = "S-1-15-3-1"   # internetClient capability（固定 SID，不依語系）
+
+
+def run_in_appcontainer(cmdline: str, cwd: str, env: Dict[str, str], timeout: float,
+                        job_handle: Optional[int] = None,
+                        allow_network: bool = False) -> Optional[Dict[str, object]]:
+    """在 AppContainer 裡執行 cmdline。回傳 {"exit_code", "stdout", "stderr", "timed_out"}；
+    無法建立隔離時回傳 None（呼叫端不得默默改成無隔離執行）。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        sid, sid_str = _container_sid()
+    except Exception:
+        return None
+    if not grant_folder(cwd, sid_str):
+        return None
+    desktop = _prepare_ui_objects(sid_str)
+    if not desktop:
+        return None
+
+    out_r, out_w = _make_pipe()
+    err_r, err_w = _make_pipe()
+    # stdin 接 NUL；必須是「可繼承」並列進 HANDLE_LIST，否則沙箱行程初始化會 0xC0000142
+    sa_inh = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
+    nul = _k32.CreateFileW("NUL", 0x80000000, 3, ctypes.byref(sa_inh), 3, 0, None)  # GENERIC_READ, OPEN_EXISTING
+    if not nul or nul == wintypes.HANDLE(-1).value:
+        nul = None
+    handles_to_close = [out_w, err_w]
+    try:
+        # 預設不給任何能力：沒有網路、沒有文件庫；allow_network 才加 internetClient
+        cap_arr = None
+        cap_sid = ctypes.c_void_p()
+        if allow_network and _adv.ConvertStringSidToSidW(ctypes.c_wchar_p(_INTERNET_CLIENT_SID), ctypes.byref(cap_sid)):
+            cap_arr = (_SID_AND_ATTRIBUTES * 1)(_SID_AND_ATTRIBUTES(cap_sid.value, 0x00000004))  # SE_GROUP_ENABLED
+        caps = _SECURITY_CAPABILITIES(sid.value, ctypes.cast(cap_arr, ctypes.c_void_p) if cap_arr else None,
+                                      1 if cap_arr else 0, 0)
+        inherit_list = [out_w, err_w] + ([nul] if nul else [])
+        inherit = (wintypes.HANDLE * len(inherit_list))(*inherit_list)
+        size = ctypes.c_size_t()
+        _k32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+        attr_buf = ctypes.create_string_buffer(size.value)
+        if not _k32.InitializeProcThreadAttributeList(attr_buf, 2, 0, ctypes.byref(size)):
+            return None
+        try:
+            _k32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t,
+                                                       ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                                                       ctypes.c_void_p]
+            if not _k32.UpdateProcThreadAttribute(attr_buf, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                                                  ctypes.byref(caps), ctypes.sizeof(caps), None, None):
+                return None
+            if not _k32.UpdateProcThreadAttribute(attr_buf, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                  inherit, ctypes.sizeof(inherit), None, None):
+                return None
+
+            si = _STARTUPINFOEXW()
+            si.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+            desk_buf = ctypes.create_unicode_buffer(desktop)
+            si.StartupInfo.lpDesktop = ctypes.cast(desk_buf, wintypes.LPWSTR)
+            si.StartupInfo.hStdInput = nul
+            si.StartupInfo.hStdOutput = out_w
+            si.StartupInfo.hStdError = err_w
+            si.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+            pi = _PROCESS_INFORMATION()
+            cmd_buf = ctypes.create_unicode_buffer(cmdline)
+            env_buf = _env_block(env)
+            flags = (EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW
+                     | CREATE_UNICODE_ENVIRONMENT | BELOW_NORMAL_PRIORITY_CLASS)
+            _k32.CreateProcessW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+                                            wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+                                            ctypes.c_void_p, ctypes.c_void_p]
+            if not _k32.CreateProcessW(None, cmd_buf, None, None, True, flags, env_buf, cwd,
+                                       ctypes.byref(si), ctypes.byref(pi)):
+                global last_error
+                last_error = f"CreateProcessW 失敗 (WinError {ctypes.get_last_error()})"
+                return None
+        finally:
+            _k32.DeleteProcThreadAttributeList(attr_buf)
+    finally:
+        for h in handles_to_close:
+            _k32.CloseHandle(wintypes.HANDLE(h))
+        if nul:
+            _k32.CloseHandle(wintypes.HANDLE(nul))
+
+    try:
+        if job_handle:
+            if not _k32.AssignProcessToJobObject(wintypes.HANDLE(int(job_handle)), pi.hProcess):
+                _k32.TerminateProcess(pi.hProcess, 1)
+                return None
+        out_chunks: list = []
+        err_chunks: list = []
+        t1 = threading.Thread(target=_read_all, args=(out_r, out_chunks), daemon=True)
+        t2 = threading.Thread(target=_read_all, args=(err_r, err_chunks), daemon=True)
+        t1.start()
+        t2.start()
+        _k32.ResumeThread(pi.hThread)
+        wait_ms = INFINITE if timeout is None else int(max(0.1, timeout) * 1000)
+        timed_out = _k32.WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_TIMEOUT
+        if timed_out:
+            if job_handle:
+                _k32.TerminateJobObject(wintypes.HANDLE(int(job_handle)), 1)
+            _k32.TerminateProcess(pi.hProcess, 1)
+            _k32.WaitForSingleObject(pi.hProcess, 5000)
+        code = wintypes.DWORD()
+        _k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+        t1.join(5)
+        t2.join(5)
+
+        def _dec(chunks):
+            raw = b"".join(chunks)
+            for enc in ("utf-8", "cp950", "latin-1"):
+                try:
+                    return raw.decode(enc)
+                except UnicodeDecodeError:
+                    continue
+            return raw.decode("utf-8", "replace")
+        return {"exit_code": int(code.value) if not timed_out else -2, "stdout": _dec(out_chunks),
+                "stderr": _dec(err_chunks), "timed_out": timed_out, "sid": sid_str}
+    finally:
+        _k32.CloseHandle(pi.hThread)
+        _k32.CloseHandle(pi.hProcess)
+        _k32.CloseHandle(wintypes.HANDLE(out_r))
+        _k32.CloseHandle(wintypes.HANDLE(err_r))

@@ -76,7 +76,8 @@ def get_stored_dlc_tokens(settings_manager: Any = None) -> Dict[str, str]:
         except Exception:
             pass
 
-    license_file = Path(__file__).resolve().parent.parent / "data" / "dlc_licenses.json"
+    from core import runtime_paths as _rp
+    license_file = _rp.writable_data_dir() / "dlc_licenses.json"
     if license_file.exists():
         try:
             data = json.loads(license_file.read_text(encoding="utf-8"))
@@ -109,7 +110,8 @@ def save_dlc_license_token(
         except Exception:
             pass
 
-    license_file = Path(__file__).resolve().parent.parent / "data" / "dlc_licenses.json"
+    from core import runtime_paths as _rp
+    license_file = _rp.writable_data_dir() / "dlc_licenses.json"
     license_file.parent.mkdir(parents=True, exist_ok=True)
     existing: Dict[str, str] = {}
     if license_file.exists():
@@ -138,7 +140,8 @@ def has_valid_dlc_license(
 
 
 def _content_keys_file() -> Path:
-    return Path(__file__).resolve().parent.parent / "data" / "dlc_content_keys.json"
+    from core import runtime_paths as _rp
+    return _rp.writable_data_dir() / "dlc_content_keys.json"
 
 
 def save_dlc_content_key(dlc_id: str, key_b64: str, settings_manager: Any = None) -> None:

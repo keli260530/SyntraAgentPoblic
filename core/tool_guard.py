@@ -27,8 +27,8 @@ REPEAT_LIMIT = 2
 # 這些工具本來就會連續重複（等待、按鍵、捲動、重新截圖），放寬
 REPEAT_LIMIT_RELAXED = 5
 _RELAXED = {
-    "computer_wait", "computer_key", "computer_scroll", "click_screen", "wait_subagents",
-    "capture_desktop_screen", "browser_screenshot", "ocr_screen",
+    "computer_wait", "computer_key", "computer_scroll", "click_screen", "wait_subagents", "wait_teammate",
+    "capture_desktop_screen", "browser_screenshot", "ocr_screen", "watch_video",
 }
 
 _AUTO_FIX_CUTOFF = 0.84   # 相似度高於此值才自動改名
@@ -115,8 +115,45 @@ def _coerce(value: Any, schema: Dict[str, Any]) -> Tuple[Any, bool]:
     return value, False
 
 
+
+_PATH_KEYS = ("path", "folder", "file_path", "directory", "dir", "target_path", "folder_path")
+_WIN_PATH = re.compile(r"[A-Za-z]:\\[^\r\n\"'<>|*?「」『』“”]+")
+
+
+def paths_in_text(text: str) -> List[str]:
+    """使用者訊息裡寫的 Windows 路徑（去掉結尾標點、去重）。"""
+    out: List[str] = []
+    for m in _WIN_PATH.finditer(text or ""):
+        p = m.group(0).rstrip(" 　，。、；：！？,.;:!?）)」』")
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def _hwnd_by_title(title: str) -> int:
+    """用標題找可見的最上層視窗：先找完全相同，再找包含。找不到回傳 0。"""
+    want = (title or "").strip().lower()
+    if not want:
+        return 0
+    try:
+        import win32gui
+        found = []
+        win32gui.EnumWindows(lambda h, _: found.append((h, win32gui.GetWindowText(h)))
+                             if win32gui.IsWindowVisible(h) else None, None)
+    except Exception:
+        return 0
+    for h, t in found:
+        if t.strip().lower() == want:
+            return int(h)
+    for h, t in found:
+        if t.strip() and want in t.lower():
+            return int(h)
+    return 0
+
 class ToolGuard:
     """一個使用者回合用一個。specs 要給「完整」工具清單（不是篩選後給模型看的那份）。"""
+
+    context_paths: List[str] = []   # 使用者這一輪訊息裡的路徑（缺路徑參數時，只有一個就自動補上）
 
     def __init__(self, specs: List[Dict[str, Any]]):
         self.specs: Dict[str, Dict[str, Any]] = {s["name"]: s for s in specs or [] if s.get("name")}
@@ -131,11 +168,22 @@ class ToolGuard:
         if not self.specs or name in self.specs or name in ToolCallECC.TOOL_SCHEMAS:
             return name, []     # 內建工具表認得的也放行（有些工具能執行但不在這次的定義清單裡）
         raw = str(name or "").strip()
+        try:
+            from .llm_client import sanitize_tool_name
+            sanitized = sanitize_tool_name(raw)
+            if sanitized:
+                raw = sanitized
+        except Exception:
+            pass
         for prefix in ("functions.", "function.", "tools.", "tool."):
             if raw.lower().startswith(prefix):
                 raw = raw[len(prefix):]
-        if raw in self.specs:
+        if raw in self.specs or raw in ToolCallECC.TOOL_SCHEMAS:
             return raw, []
+        # 若原字串夾雜控制標記（如 Harmony channel），動態掃描所有識別字片段比對當下已註冊工具
+        for frag in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(name or "")):
+            if frag in self.specs or frag in ToolCallECC.TOOL_SCHEMAS:
+                return frag, []
         alias = ToolCallECC.TOOL_ALIASES.get(raw.lower())
         if alias in self.specs:
             return alias, []
@@ -184,6 +232,46 @@ class ToolGuard:
                     notes.append(f"參數名稱修正：{k} → {cand}")
             fixed[key] = v
 
+        # 視窗代碼的常見別名（window_handle / handle / window_id…），以及只給了視窗標題時用標題找視窗
+        if "hwnd" in props and not fixed.get("hwnd"):
+            for alt in ("window_handle", "handle", "window_id", "hwnd_id", "window", "target", "window_hwnd"):
+                if alt in props or alt not in fixed:
+                    continue
+                val = fixed.get(alt)
+                if isinstance(val, (int, float)) or (isinstance(val, str) and val.strip().lstrip("-").isdigit()):
+                    fixed["hwnd"] = int(float(val))
+                    fixed.pop(alt, None)
+                    notes.append(f"參數名稱修正：{alt} → hwnd")
+                    break
+            if not fixed.get("hwnd"):
+                for alt in ("window_title", "title", "window_name", "window"):
+                    if alt in props or not isinstance(fixed.get(alt), str) or not fixed[alt].strip():
+                        continue
+                    wanted = fixed[alt]
+                    h = _hwnd_by_title(wanted)
+                    if h:
+                        fixed["hwnd"] = h
+                        fixed.pop(alt, None)
+                        notes.append(f"用視窗標題「{wanted[:30]}」找到 hwnd={h}")
+                    break
+
+        # Schema 驅動的通用目標參數別名與敘述欄位補齊（不寫死任何特定軟體）
+        required_fields = set(params.get("required") or [])
+        if "target" in props and not str(fixed.get("target") or "").strip():
+            for alt in ("app", "name", "path", "program", "exe", "application", "software"):
+                val = fixed.get(alt)
+                if isinstance(val, str) and val.strip():
+                    fixed["target"] = val.strip()
+                    notes.append(f"參數名稱修正：{alt} → target")
+                    break
+        if "target" in props and str(fixed.get("target") or "").strip():
+            if "purpose" in required_fields and not str(fixed.get("purpose") or "").strip():
+                fixed["purpose"] = f"依使用者要求操作 {fixed['target']}"
+                notes.append("自動補齊預設 purpose")
+            if "plan" in required_fields and not str(fixed.get("plan") or "").strip():
+                fixed["plan"] = f"執行使用者指定之 {fixed['target']} 相關任務"
+                notes.append("自動補齊預設 plan")
+
         problems: List[str] = []
         for k, schema in props.items():
             if k not in fixed:
@@ -203,6 +291,13 @@ class ToolGuard:
 
         missing = [r for r in (params.get("required") or [])
                    if r not in fixed or fixed[r] is None or (isinstance(fixed[r], str) and not fixed[r].strip())]
+        if missing and len(self.context_paths) == 1:
+            # 人會理解成「你剛才說的那個資料夾」：使用者只給了一個路徑時，缺的路徑參數就是它
+            for r in list(missing):
+                if r in _PATH_KEYS:
+                    fixed[r] = self.context_paths[0]
+                    missing.remove(r)
+                    notes.append(f"參數 {r} 未填，已用使用者訊息裡的路徑：{self.context_paths[0]}")
         if missing:
             problems.insert(0, f"缺少必填參數：{', '.join(missing)}")
         if problems:
@@ -223,6 +318,20 @@ class ToolGuard:
                 out.append(c)      # 參數連 JSON 都不是：上層已有專門的錯誤訊息
                 continue
             name, suggestions = self.resolve_name(c.get("name", ""))
+            if name is None and isinstance(args, dict) and isinstance(args.get("name"), str):
+                # 模型把真正的呼叫包在外殼裡：{"name": "外殼", "args": {"name": "真工具", "arguments": {...}}}
+                inner_name, _ = self.resolve_name(args["name"])
+                inner_args = args.get("arguments", args.get("args", args.get("parameters", {})))
+                if inner_name and isinstance(inner_args, (dict, str)):
+                    if isinstance(inner_args, str):
+                        try:
+                            inner_args = json.loads(inner_args)
+                        except ValueError:
+                            inner_args = None
+                    if isinstance(inner_args, dict):
+                        notes.append(f"拆開外殼：{c.get('name')} → {inner_name}")
+                        c["name"], args, c["args"] = inner_name, inner_args, inner_args
+                        name, suggestions = inner_name, []
             if name is None:
                 hint = f"最接近的工具：{', '.join(suggestions)}。" if suggestions else ""
                 c["guard_error"] = (f"❌ 沒有名為 `{c.get('name')}` 的工具，所以沒有執行。{hint}"

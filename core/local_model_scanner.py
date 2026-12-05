@@ -94,8 +94,8 @@ def _parse_models(kind: str, data: Any) -> List[str]:
 
 class LocalModelScanner:
     def __init__(self, data_dir: Optional[Path] = None, timeout: float = 1.5):
-        base_dir = Path(__file__).resolve().parent.parent
-        self.data_dir = data_dir or (base_dir / "data")
+        from core import runtime_paths as _rp_user  # 使用者資料放「文件\Syntra」
+        self.data_dir = data_dir or _rp_user.writable_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.dismissed_path = self.data_dir / "local_models_dismissed.json"
         self.timeout = timeout

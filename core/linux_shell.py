@@ -18,24 +18,19 @@ from typing import List, Optional, Tuple
 
 _CACHE: Optional[Tuple[str, str]] = None  # (kind, exe)
 
-_GIT_BASH_CANDIDATES = [
-    r"C:\Program Files\Git\bin\bash.exe",
-    r"C:\Program Files (x86)\Git\bin\bash.exe",
-    os.path.expandvars(r"%LOCALAPPDATA%\Programs\Git\bin\bash.exe"),
-]
-
-
 def _find_git_bash() -> Optional[str]:
-    for p in _GIT_BASH_CANDIDATES:
-        if p and Path(p).is_file():
-            return p
+    from core import runtime_paths as _rp
     git = shutil.which("git")
     if git:
         # ...\Git\cmd\git.exe → ...\Git\bin\bash.exe
         cand = Path(git).resolve().parent.parent / "bin" / "bash.exe"
         if cand.is_file():
             return str(cand)
-    return None
+    found = _rp.find_executable(
+        program_files_subpaths=("Git/bin/bash.exe",),
+        local_appdata_subpaths=("Programs/Git/bin/bash.exe",),
+    )
+    return str(found) if found else None
 
 
 def _wsl_has_distro() -> Optional[str]:

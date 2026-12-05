@@ -95,4 +95,7 @@ def context_note(app_key: str) -> str:
     name = (app_playbooks.PLAYBOOKS.get(app_key) or {}).get("name", app_key)
     return (f"[前後文：使用者前一輪用的是 {name}。這則要求沒有指定軟體，指的是「在 {name} 裡」操作"
             f"（例如「新增檔案」＝在 {name} 開新文件），不是在專案資料夾建立檔案。"
-            f"請用 type_in_app（app=\"{app_key}\"）直接在 {name} 視窗操作；使用者沒說要存檔就不要存檔。]\n")
+            f"請用 type_in_app（app=\"{app_key}\"）直接在 {name} 視窗操作；使用者沒說要存檔就不要存檔。"
+            f"要接在現有內容後面（「在下面／後面加上」）用 position=\"end\"；"
+            f"要用文件裡現有的內容或數字就先 read_app_document 讀出來；要用軟體的內建功能（圖表、頁碼、匯出…）"
+            f"先 find_app_feature 找、再 use_app_feature 打開，不要用文字或符號假裝做出來。]\n")

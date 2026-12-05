@@ -30,6 +30,7 @@ import win32con
 import win32gui
 import win32process
 
+from core.desktop_input import real_input  # 實體滑鼠鍵盤／剪貼簿：多代理時輪流用
 from core.permissions import KNOWN_APPS
 
 _ICON_INDEX_RE = re.compile(r',\s*-?\d+\s*$')
@@ -228,8 +229,8 @@ def scan_all_local_apps(force_refresh: bool = False) -> List[Dict[str, Any]]:
             "publisher": "Google LLC",
             "version": "1.18.0",
             "source": "桌面捷徑 / 已安裝程式",
-            "launch_target": "C:\\Users\\Tim\\AppData\\Local\\Google\\Gemini\\Gemini.exe",
-            "shortcut_path": "C:\\Users\\Tim\\Desktop\\Gemini.lnk",
+            "launch_target": "C:\\Users\\<User>\\AppData\\Local\\Google\\Gemini\\Gemini.exe",
+            "shortcut_path": "C:\\Users\\<User>\\Desktop\\Gemini.lnk",
             "is_google": True,
         },
         ...
@@ -482,9 +483,10 @@ def scan_all_local_apps(force_refresh: bool = False) -> List[Dict[str, Any]]:
                 continue
             try:
                 gui_hits = []
-                for fname in os.listdir(p_clean)[:60]:
-                    if not fname.lower().endswith(".exe"):
-                        continue
+                # 先只挑出執行檔再設上限：資料夾裡的 dll／說明檔等不佔名額，避免排在後面的主程式被漏掉
+                with os.scandir(p_clean) as it:
+                    exe_names = [e.name for e in it if e.name.lower().endswith(".exe") and e.is_file()]
+                for fname in sorted(exe_names)[:200]:
                     stem = os.path.splitext(fname)[0].strip()
                     if any(tok in stem.lower() for tok in ("unins", "setup", "install", "update", "crash", "helper", "daemon", "server", "cli")):
                         continue
@@ -498,11 +500,14 @@ def scan_all_local_apps(force_refresh: bool = False) -> List[Dict[str, Any]]:
     except Exception:
         pass
 
-    # 6. 補齊 Windows 內建核心工具（記事本、檔案總管、終端機）
+    # 6. 補齊 Windows 內建核心工具（記事本、檔案總管、終端機；動態依 SystemRoot 解析）
+    from core import runtime_paths as _rp
+    _sr = _rp.system_root()
+    _s32 = _rp.system32_dir()
     builtin_candidates = [
-        ("notepad", "記事本 (Notepad)", "Microsoft Corporation", r"C:\Windows\System32\notepad.exe"),
-        ("explorer", "檔案總管 (Explorer)", "Microsoft Corporation", r"C:\Windows\explorer.exe"),
-        ("windowsterminal", "Windows 終端機 (PowerShell / CMD)", "Microsoft Corporation", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+        ("notepad", "記事本 (Notepad)", "Microsoft Corporation", str(_s32 / "notepad.exe")),
+        ("explorer", "檔案總管 (Explorer)", "Microsoft Corporation", str(_sr / "explorer.exe")),
+        ("windowsterminal", "Windows 終端機 (PowerShell / CMD)", "Microsoft Corporation", str(_s32 / "WindowsPowerShell" / "v1.0" / "powershell.exe")),
     ]
     for b_key, b_name, b_pub, b_path in builtin_candidates:
         if b_key not in by_key and os.path.exists(b_path):
@@ -551,10 +556,11 @@ def default_google_allowed_apps() -> List[Dict[str, str]]:
 
 def compute_effective_allowed_apps(settings: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
     """
-    計算目前生效的允許應用程式清單：
-    - 若使用者尚未手動排除 Google 應用（不在 `denied` 清單中），則所有本機掃描到的 Google 應用（如 Chrome、Gemini）預設允許。
-    - 非 Google 應用預設一律關閉，除非在使用者勾選開啟的 `allowed` 清單中。
+    計算目前生效的允許應用程式清單（規則統一在 permissions.is_app_allowed）：
+    - 使用者手動關閉（`denied`）→ 關；手動開啟（`allowed`）→ 開。
+    - 其餘依預設：敏感類（通訊／金融／密碼憑證／遠端控制／系統管理）關，一般程式開。
     """
+    from . import permissions as _perms
     perms = (settings or {}).get("permissions") or {}
     apps_sec = perms.get("apps") if isinstance(perms.get("apps"), dict) else {}
     saved_allowed = apps_sec.get("allowed")
@@ -568,11 +574,13 @@ def compute_effective_allowed_apps(settings: Optional[Dict[str, Any]]) -> List[D
                 if k and k not in denied_keys:
                     by_key[k] = {"key": k, "name": str(item.get("name") or k)}
 
-    # 自動納入未曾被使用者手動關閉的 Google 應用程式（如 Google Chrome, Google Gemini）
-    for g_app in default_google_allowed_apps():
-        gk = g_app["key"]
-        if gk not in denied_keys and gk not in by_key:
-            by_key[gk] = dict(g_app)
+    # 本機讀到的程式：沒被手動關閉、且預設為開（一般程式）的都算
+    for app in scan_all_local_apps(False) or []:
+        k = str(app.get("key") or "").strip()
+        if not k or k in denied_keys or k in by_key:
+            continue
+        if _perms.app_default_allowed(k, str(app.get("name") or ""), str(app.get("publisher") or "")):
+            by_key[k] = {"key": k, "name": str(app.get("name") or k)}
 
     return list(by_key.values())
 
@@ -753,21 +761,43 @@ def wake_up_chromium_accessibility(hwnd: int) -> None:
 
 
 def _is_dnd_background_only(desktop_ctrl: Any) -> bool:
-    """免打擾（手動 DND / 遊戲 / 觀影）啟動時，任務照常執行但禁止搶奪或佔用前端畫面。"""
+    """當使用者正在主動操作電腦、手動免打擾、打遊戲或看影片時，啟動與重用軟體一律保持背景不佔畫面、不搶焦點。"""
     cg = getattr(desktop_ctrl, "context_guard", None) if desktop_ctrl is not None else None
     if cg is None:
         return False
+    try:
+        state = cg.evaluate_state()
+        if isinstance(state, dict):
+            if "can_use_foreground" in state and not state["can_use_foreground"]:
+                return True
+            if state.get("mode") in ("MANUAL_DND", "GAMING", "VIDEO", "HOMEWORK_ACTIVE"):
+                return True
+    except Exception:
+        pass
     fn = getattr(cg, "is_dnd_active", None)
     if callable(fn):
         try:
             return bool(fn())
         except Exception:
             return False
+    return False
+
+
+def _background_launch_startupinfo(keep_background: bool):
+    """啟動子程序時抑制滑鼠忙碌轉圈 (STARTF_FORCEOFFFEEDBACK)，且在使用者操作電腦期間直接以背景不搶焦點最小化啟動 (SW_SHOWMINNOACTIVE)。"""
+    if os.name != "nt":
+        return None, 0
+    flags = 0
     try:
-        state = cg.evaluate_state()
-        return state.get("mode") in ("MANUAL_DND", "GAMING", "VIDEO")
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= 0x00000080  # STARTF_FORCEOFFFEEDBACK：不讓前景滑鼠出現轉圈游標
+        if keep_background:
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE：直接在工作列背景啟動，完全不彈出視窗佔用使用者畫面
+            flags |= getattr(psutil, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+        return si, flags
     except Exception:
-        return False
+        return None, 0
 
 
 def bring_window_to_front(hwnd: int) -> bool:
@@ -830,7 +860,7 @@ def find_matching_open_window(desktop_ctrl: Any, app_info: Dict[str, Any], raw_t
 def smart_launch_application(desktop_ctrl: Any, target: str) -> Dict[str, Any]:
     """
     強化版 `DesktopController.launch_application`：
-    1. 自動解析軟體名稱（如 `Gemini`）、桌面捷徑 (`C:\\Users\\Tim\\Desktop\\Gemini.lnk`) 或含 `,0` 的登錄檔路徑。
+    1. 自動解析軟體名稱（如 `Gemini`）、桌面捷徑 (`C:\\Users\\<User>\\Desktop\\Gemini.lnk`) 或含 `,0` 的登錄檔路徑。
     2. 對於 Electron / Chromium 應用（如 `Gemini.exe`），自動附加 `--force-renderer-accessibility` 啟動，
        確保無障礙元件樹 100% 暴露。
     3. 啟動後自動等待視窗出現（最長 3.5 秒）、喚醒並置於前景，直接回傳 `hwnd` 與視窗標題，
@@ -839,6 +869,13 @@ def smart_launch_application(desktop_ctrl: Any, target: str) -> Dict[str, Any]:
     raw = (target or "").strip()
     if not raw:
         return {"ok": False, "error": "未指定要開啟的軟體名稱或路徑。"}
+
+    # 優先重用已開啟（含最小化在工作列）的既有視窗，避免重複開新空視窗蓋掉使用者原本開啟的檔案
+    reuse_fn = getattr(desktop_ctrl, "try_reuse_existing_window", None)
+    if callable(reuse_fn):
+        reused = reuse_fn(raw)
+        if reused is not None:
+            return reused
 
     app_info = resolve_app_launch_target(raw)
     launch_path = ""
@@ -887,6 +924,9 @@ def smart_launch_application(desktop_ctrl: Any, target: str) -> Dict[str, Any]:
         via_start_menu = True
         app_info = dict(app_info, name=str(res.get("launched") or app_info.get("name") or raw))
 
+    dnd_bg = _is_dnd_background_only(desktop_ctrl)
+    si_bg, flags_bg = _background_launch_startupinfo(dnd_bg)
+
     try:
         if via_start_menu:
             pass
@@ -906,6 +946,16 @@ def smart_launch_application(desktop_ctrl: Any, target: str) -> Dict[str, Any]:
                     [actual_exec, "--force-renderer-accessibility"],
                     cwd=exe_dir,
                     close_fds=True,
+                    startupinfo=si_bg,
+                    creationflags=flags_bg,
+                )
+            elif dnd_bg:
+                subprocess.Popen(
+                    [actual_exec],
+                    cwd=exe_dir,
+                    close_fds=True,
+                    startupinfo=si_bg,
+                    creationflags=flags_bg,
                 )
             else:
                 os.startfile(actual_exec)
@@ -922,7 +972,7 @@ def smart_launch_application(desktop_ctrl: Any, target: str) -> Dict[str, Any]:
         else:
             return {"ok": False, "error": f"無法開啟「{raw}」（解析路徑：{actual_exec}）：{e}"}
 
-    # 等待視窗出現並置於前景（最長輪詢 3.5 秒）
+    # 等待視窗出現（最長輪詢 3.5 秒）
     matched_win = None
     deadline = time.time() + (8.0 if via_start_menu else 3.5)  # Store App 啟動比較慢
     while time.time() < deadline:
@@ -939,7 +989,6 @@ def smart_launch_application(desktop_ctrl: Any, target: str) -> Dict[str, Any]:
         "app_key": app_info.get("key", ""),
     }
 
-    dnd_bg = _is_dnd_background_only(desktop_ctrl)
     if matched_win and matched_win.get("hwnd"):
         hwnd = int(matched_win["hwnd"])
         if dnd_bg:
@@ -964,7 +1013,7 @@ def smart_launch_application(desktop_ctrl: Any, target: str) -> Dict[str, Any]:
                 f"已成功開啟並聚焦視窗「{matched_win.get('title')}」(hwnd={hwnd})。"
                 f"請直接呼叫 inspect_accessibility_tree(hwnd={hwnd}) 取得畫面上的「新對話 / 輸入框 / 建立筆記本」等元件 ID，"
                 f"接著用 ui_invoke 點擊按鈕或用 ui_type 輸入提示詞（可設 press_enter=True 直接送出），切勿改用 web_search！"
-                f"如果是要在文件／試算表裡輸入內容（Word、Excel、記事本…），直接呼叫 type_in_app 即可，不必先讀結構樹；"
+                f"如果是要在文件／試算表裡輸入內容（Word、Excel、記事本…），直接呼叫 type_in_app 即可，不必先讀結構樹；要用軟體的某個內建功能先用 find_app_feature 找、再用 use_app_feature 打開；"
                 f"使用者的要求還沒做完就繼續做，不要停下來叫使用者再說一次。"
             )
     else:
@@ -1064,11 +1113,12 @@ def enhanced_dump_window_tree(
 
     import uiautomation as auto
 
-    eff_depth = max(int(max_depth or 12), 12)
-    eff_max_nodes = max(int(max_nodes or 120), 120)
+    eff_depth = max(1, int(max_depth)) if max_depth is not None else 12
+    eff_max_nodes = max(1, int(max_nodes)) if max_nodes is not None else 120
 
     engine._cached_nodes.clear()
     engine._last_hwnd = hwnd
+    _used_ids: set = set()
 
     with engine.com_initialized():
         try:
@@ -1100,12 +1150,19 @@ def enhanced_dump_window_tree(
             core_interactive_types = {
                 "Button", "Edit", "Document", "Text", "CheckBox", "RadioButton",
                 "ComboBox", "MenuItem", "TabItem", "TreeItem", "ListItem",
-                "Hyperlink", "Slider", "ToolBar",
+                "Hyperlink", "Slider", "ToolBar", "SplitButton",
             }
 
-            def _traverse(ctrl: Any, logical_depth: int, raw_depth: int):
-                if node_counter[0] >= eff_max_nodes or logical_depth > eff_depth or raw_depth > 28:
-                    return
+            from collections import deque as _deque
+            queue = _deque([(root_ctrl, 0, 0)])
+            visited_raw = 0
+            max_raw_visit = max(eff_max_nodes * 8, 900)
+
+            while queue and node_counter[0] < eff_max_nodes and visited_raw < max_raw_visit:
+                ctrl, logical_depth, raw_depth = queue.popleft()
+                visited_raw += 1
+                if logical_depth > eff_depth or raw_depth > 28:
+                    continue
                 try:
                     c_type = ctrl.ControlTypeName or "Unknown"
                     if c_type.endswith("Control"):
@@ -1114,37 +1171,56 @@ def enhanced_dump_window_tree(
                     rect = ctrl.BoundingRectangle
                     w = rect.width() if hasattr(rect, "width") else (rect[2] - rect[0] if len(rect) >= 4 else 0)
                     h = rect.height() if hasattr(rect, "height") else (rect[3] - rect[1] if len(rect) >= 4 else 0)
-                    if w <= 0 or h <= 0:
-                        return
+
+                    is_offscreen = False
+                    try:
+                        is_offscreen = bool(ctrl.IsOffscreen)
+                    except Exception:
+                        pass
+
+                    if (w <= 0 or h <= 0) and not is_offscreen:
+                        continue
 
                     patterns = []
                     val = ""
                     try:
-                        if hasattr(ctrl, "GetValuePattern") and ctrl.GetValuePattern():
-                            val = (ctrl.GetValuePattern().Value or "").strip()
+                        vp = ctrl.GetValuePattern() if hasattr(ctrl, "GetValuePattern") else None
+                        if vp:
+                            val = (vp.Value or "").strip()
                             patterns.append("Value")
                     except Exception:
                         pass
                     if not val:
                         try:
-                            if hasattr(ctrl, "GetLegacyIAccessiblePattern") and ctrl.GetLegacyIAccessiblePattern():
-                                val = (ctrl.GetLegacyIAccessiblePattern().Value or "").strip()
+                            lp = ctrl.GetLegacyIAccessiblePattern() if hasattr(ctrl, "GetLegacyIAccessiblePattern") else None
+                            if lp:
+                                val = (lp.Value or "").strip()
                         except Exception:
                             pass
-                    try:
-                        if hasattr(ctrl, "GetInvokePattern") and ctrl.GetInvokePattern():
-                            patterns.append("Invoke")
-                    except Exception:
-                        pass
-                    try:
-                        if hasattr(ctrl, "GetTogglePattern") and ctrl.GetTogglePattern():
-                            patterns.append("Toggle")
-                    except Exception:
-                        pass
+                    for pat_method, pat_label in (
+                        ("GetInvokePattern", "Invoke"),
+                        ("GetTogglePattern", "Toggle"),
+                        ("GetSelectionItemPattern", "Select"),
+                        ("GetExpandCollapsePattern", "ExpandCollapse"),
+                        ("GetScrollItemPattern", "ScrollItem"),
+                    ):
+                        try:
+                            if hasattr(ctrl, pat_method) and getattr(ctrl, pat_method)():
+                                patterns.append(pat_label)
+                        except Exception:
+                            pass
 
                     auto_id = ""
                     try:
                         auto_id = (ctrl.AutomationId or "").strip()
+                    except Exception:
+                        pass
+
+                    runtime_id: Tuple[int, ...] = ()
+                    try:
+                        rid = ctrl.GetRuntimeId()
+                        if rid:
+                            runtime_id = tuple(int(x) for x in rid)
                     except Exception:
                         pass
 
@@ -1161,13 +1237,16 @@ def enhanced_dump_window_tree(
                         pass
 
                     rect_tuple = (
-                        (rect.left, rect.top, rect.right, rect.bottom)
+                        (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
                         if hasattr(rect, "left")
-                        else (rect[0], rect[1], rect[2], rect[3])
+                        else (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
                     )
 
                     # 判斷是否為有意義的控制項（排除無名無值的空白 Group/Pane/Custom 容器）
-                    is_empty_container = c_type in ("Group", "Pane", "Custom", "Window") and not name and not val and not patterns and not is_focused
+                    is_empty_container = (
+                        c_type in ("Group", "Pane", "Custom", "Window")
+                        and not name and not val and not patterns and not is_focused
+                    )
                     is_significant = (
                         not is_empty_container
                         and (
@@ -1181,7 +1260,10 @@ def enhanced_dump_window_tree(
 
                     if is_significant or raw_depth == 0:
                         node_counter[0] += 1
-                        node_id = f"#{node_counter[0]}"
+                        try:
+                            node_id = engine.stable_node_id(target_hwnd, runtime_id, c_type, name, auto_id, _used_ids)
+                        except Exception:
+                            node_id = f"#{node_counter[0]}"
                         node = AccessibilityNode(
                             node_id=node_id,
                             name=name,
@@ -1190,23 +1272,27 @@ def enhanced_dump_window_tree(
                             rect=rect_tuple,
                             value=val,
                             is_enabled=is_enabled,
-                            is_visible=True,
+                            is_visible=not is_offscreen,
                             is_focused=is_focused,
                             supported_patterns=patterns,
                             raw_control=ctrl,
+                            hwnd=target_hwnd,
+                            runtime_id=runtime_id,
+                            is_offscreen=is_offscreen,
                         )
                         nodes_dict[node_id] = node
                         tree_lines.append(node.format_line(indent=min(logical_depth, 8)))
 
                     next_logical = logical_depth if is_empty_container else (logical_depth + 1)
-                    for child in ctrl.GetChildren():
-                        if node_counter[0] >= eff_max_nodes:
-                            break
-                        _traverse(child, next_logical, raw_depth + 1)
+                    if next_logical <= eff_depth and raw_depth < 28:
+                        try:
+                            for child in (ctrl.GetChildren() or []):
+                                queue.append((child, next_logical, raw_depth + 1))
+                        except Exception:
+                            pass
                 except Exception:
                     pass
 
-            _traverse(root_ctrl, 0, 0)
             engine._cached_nodes = nodes_dict
 
             header_lines: List[str] = [
@@ -1232,6 +1318,12 @@ def enhanced_dump_window_tree(
                     "(提示：若此視窗為 Electron/Chromium 應用且僅顯示頂層視窗，請直接呼叫 ui_type(element_id='input', text='...', press_enter=True) "
                     "或使用 inspect_window_background / capture_desktop_screen 輔助定位)"
                 )
+            elif queue and (node_counter[0] >= eff_max_nodes or visited_raw >= max_raw_visit):
+                tree_lines.append(
+                    f"(只列出前 {node_counter[0]} 個元件，還有元件沒列出。要找的按鈕、工具、選項或欄位不在上面時，"
+                    "請帶 query 參數用名稱搜尋整棵樹，例如 {\"query\": \"儲存\"}（可用 | 分隔多個說法），"
+                    "再用回傳的 #ID 呼叫 ui_invoke／ui_type，比猜座標點擊可靠)"
+                )
 
             full_text = "\n".join(header_lines + tree_lines)
             return full_text, {k: v.to_dict() for k, v in nodes_dict.items()}
@@ -1254,14 +1346,15 @@ def enhanced_invoke_element_by_id(engine: Any, element_id: str, desktop_ctrl: An
         # 針對「新對話 / New chat」提供智慧快捷鍵備援（Gemini / ChatGPT / Claude 桌面版通用 Ctrl+Shift+O 或 Ctrl+N）
         q_low = (element_id or "").strip().lower()
         if any(k in q_low for k in ("新對話", "新的對話", "new chat", "new conversation")) and target_hwnd and desktop_ctrl:
-            bring_window_to_front(target_hwnd)
-            time.sleep(0.15)
             try:
                 from pynput.keyboard import Key
-                with desktop_ctrl.keyboard.pressed(Key.ctrl):
-                    with desktop_ctrl.keyboard.pressed(Key.shift):
-                        desktop_ctrl.keyboard.press("o")
-                        desktop_ctrl.keyboard.release("o")
+                with real_input():
+                    bring_window_to_front(target_hwnd)
+                    time.sleep(0.15)
+                    with desktop_ctrl.keyboard.pressed(Key.ctrl):
+                        with desktop_ctrl.keyboard.pressed(Key.shift):
+                            desktop_ctrl.keyboard.press("o")
+                            desktop_ctrl.keyboard.release("o")
                 return {
                     "ok": True,
                     "action": "hotkey_new_chat",
@@ -1274,6 +1367,14 @@ def enhanced_invoke_element_by_id(engine: Any, element_id: str, desktop_ctrl: An
             "ok": False,
             "error": f"找不到無障礙元素：[{element_id}]，請先執行 inspect_accessibility_tree 更新元件清單，或改傳入樹狀圖上的 #ID / 按鈕名稱。",
         }
+
+    # 分頁／清單項目要「選取」、選單列項目要「展開」才有效（Invoke 會回報成功但畫面沒變）：交給引擎處理，只做一次
+    if str(node.control_type or "").replace("Control", "") in ("TabItem", "ListItem", "TreeItem", "DataItem", "MenuItem",
+                                                              "Spinner", "Slider", "ScrollBar", "ProgressBar") \
+            and engine._cached_nodes.get(node.node_id) is node:
+        res = engine.invoke_element_by_id(node.node_id)
+        if res.get("ok") or res.get("action") == "no_action_value_control":
+            return res
 
     ctrl = node.raw_control
     with engine.com_initialized():
@@ -1347,16 +1448,17 @@ def enhanced_invoke_element_by_id(engine: Any, element_id: str, desktop_ctrl: An
                 "message": "目前處於免打擾背景模式，該元件沒有支援背景觸發的 UIA Pattern，已避免搶奪前端畫面。",
             }
         cx, cy = node.center_point
-        if target_hwnd:
-            bring_window_to_front(target_hwnd)
-            time.sleep(0.1)
         try:
-            if ctrl:
-                ctrl.Click(simulateMove=False)
-            elif desktop_ctrl:
-                from pynput.mouse import Button
-                desktop_ctrl.move_mouse_humanlike(cx, cy, duration=0.15)
-                desktop_ctrl.mouse.click(Button.left, 1)
+            with real_input():
+                if target_hwnd:
+                    bring_window_to_front(target_hwnd)
+                    time.sleep(0.1)
+                if ctrl:
+                    ctrl.Click(simulateMove=False)
+                elif desktop_ctrl:
+                    from pynput.mouse import Button
+                    desktop_ctrl.move_mouse_humanlike(cx, cy, duration=0.15)
+                    desktop_ctrl.mouse.click(Button.left, 1)
             return {
                 "ok": True,
                 "action": "uia_center_click",
@@ -1395,25 +1497,26 @@ def enhanced_set_element_value_by_id(
             }
         # 若無障礙樹尚未快取到節點，但有目標視窗與 desktop_ctrl，針對視窗底部中央輸入區聚焦並貼上（適用於 Gemini 等現代對話視窗）
         if target_hwnd and win32gui.IsWindow(target_hwnd) and desktop_ctrl:
-            bring_window_to_front(target_hwnd)
-            time.sleep(0.15)
             try:
-                rect = win32gui.GetWindowRect(target_hwnd)
-                w = rect[2] - rect[0]
-                h = rect[3] - rect[1]
-                # 對話型應用輸入框通常位於視窗水平中央、垂直約 82% 處
-                cx = rect[0] + int(w * 0.52)
-                cy = rect[1] + int(h * 0.82)
                 from pynput.mouse import Button
                 from pynput.keyboard import Key
-                desktop_ctrl.move_mouse_humanlike(cx, cy, duration=0.15)
-                desktop_ctrl.mouse.click(Button.left, 1)
-                time.sleep(0.12)
-                desktop_ctrl._paste_text_preserving_clipboard(value)
-                if press_enter:
+                with real_input():
+                    bring_window_to_front(target_hwnd)
                     time.sleep(0.15)
-                    desktop_ctrl.keyboard.press(Key.enter)
-                    desktop_ctrl.keyboard.release(Key.enter)
+                    rect = win32gui.GetWindowRect(target_hwnd)
+                    w = rect[2] - rect[0]
+                    h = rect[3] - rect[1]
+                    # 對話型應用輸入框通常位於視窗水平中央、垂直約 82% 處
+                    cx = rect[0] + int(w * 0.52)
+                    cy = rect[1] + int(h * 0.82)
+                    desktop_ctrl.move_mouse_humanlike(cx, cy, duration=0.15)
+                    desktop_ctrl.mouse.click(Button.left, 1)
+                    time.sleep(0.12)
+                    desktop_ctrl._paste_text_preserving_clipboard(value)
+                    if press_enter:
+                        time.sleep(0.15)
+                        desktop_ctrl.keyboard.press(Key.enter)
+                        desktop_ctrl.keyboard.release(Key.enter)
                 return {
                     "ok": True,
                     "action": "window_input_paste_fallback",
@@ -1446,9 +1549,10 @@ def enhanced_set_element_value_by_id(
                     val_pat.SetValue(value)
                     if press_enter:
                         try:
-                            ctrl.SetFocus()
-                            time.sleep(0.05)
-                            ctrl.SendKeys("{Enter}")
+                            with real_input():
+                                ctrl.SetFocus()
+                                time.sleep(0.05)
+                                ctrl.SendKeys("{Enter}")
                         except Exception:
                             pass
                     return {
@@ -1473,33 +1577,34 @@ def enhanced_set_element_value_by_id(
                     "message": "目前處於免打擾背景模式，該輸入框需前景點擊貼上，已避免搶奪前端畫面。",
                 }
             try:
-                if target_hwnd:
-                    bring_window_to_front(target_hwnd)
-                    time.sleep(0.12)
                 cx, cy = node.center_point
-                if ctrl:
-                    try:
-                        ctrl.SetFocus()
-                    except Exception:
-                        pass
-                    try:
-                        ctrl.Click(simulateMove=False)
-                    except Exception:
+                with real_input():
+                    if target_hwnd:
+                        bring_window_to_front(target_hwnd)
+                        time.sleep(0.12)
+                    if ctrl:
+                        try:
+                            ctrl.SetFocus()
+                        except Exception:
+                            pass
+                        try:
+                            ctrl.Click(simulateMove=False)
+                        except Exception:
+                            from pynput.mouse import Button
+                            desktop_ctrl.move_mouse_humanlike(cx, cy, duration=0.15)
+                            desktop_ctrl.mouse.click(Button.left, 1)
+                    else:
                         from pynput.mouse import Button
                         desktop_ctrl.move_mouse_humanlike(cx, cy, duration=0.15)
                         desktop_ctrl.mouse.click(Button.left, 1)
-                else:
-                    from pynput.mouse import Button
-                    desktop_ctrl.move_mouse_humanlike(cx, cy, duration=0.15)
-                    desktop_ctrl.mouse.click(Button.left, 1)
 
-                time.sleep(0.1)
-                desktop_ctrl._paste_text_preserving_clipboard(value)
-                if press_enter:
-                    from pynput.keyboard import Key
-                    time.sleep(0.15)
-                    desktop_ctrl.keyboard.press(Key.enter)
-                    desktop_ctrl.keyboard.release(Key.enter)
+                    time.sleep(0.1)
+                    desktop_ctrl._paste_text_preserving_clipboard(value)
+                    if press_enter:
+                        from pynput.keyboard import Key
+                        time.sleep(0.15)
+                        desktop_ctrl.keyboard.press(Key.enter)
+                        desktop_ctrl.keyboard.release(Key.enter)
 
                 return {
                     "ok": True,
@@ -1517,9 +1622,10 @@ def enhanced_set_element_value_by_id(
         # 3. 最後備援：ctrl.SendKeys
         if ctrl:
             try:
-                ctrl.SetFocus()
-                time.sleep(0.05)
-                ctrl.SendKeys(value + ("{Enter}" if press_enter else ""))
+                with real_input():
+                    ctrl.SetFocus()
+                    time.sleep(0.05)
+                    ctrl.SendKeys(value + ("{Enter}" if press_enter else ""))
                 return {
                     "ok": True,
                     "action": "uia_sendkeys",
@@ -1565,6 +1671,12 @@ def install_app_and_uia_hooks() -> None:
         key = normalize_app_key(name, cleaned)
         if key in perms_mod.KNOWN_APPS:
             return key, perms_mod.KNOWN_APPS[key][0]
+        # 市集 App（App 識別碼或 WindowsApps 安裝路徑）：同一個套件一律對到同一個 key，權限判斷才一致
+        _fam = perms_mod._package_family(name) if hasattr(perms_mod, "_package_family") else ""
+        if _fam:
+            _hit = perms_mod._store_app_index().get(_fam)
+            if _hit:
+                return _hit
         for app in scan_all_local_apps():
             if app["key"] == key:
                 return key, app["name"]
@@ -1577,15 +1689,8 @@ def install_app_and_uia_hooks() -> None:
     def _patched_allowed_apps(settings: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
         return compute_effective_allowed_apps(settings)
 
-    def _patched_is_app_allowed(settings: Optional[Dict[str, Any]], key: str) -> bool:
-        if not key or key in perms_mod._SELF_APPS:
-            return True
-        eff = compute_effective_allowed_apps(settings)
-        return any(a.get("key") == key for a in eff)
-
+    # is_app_allowed 不再改寫：唯一規則在 permissions.is_app_allowed（敏感預設關、一般預設開、手動設定優先）
     perms_mod.allowed_apps = _patched_allowed_apps
-    perms_mod.is_app_allowed = _patched_is_app_allowed
-    brain_mod.is_app_allowed = _patched_is_app_allowed
 
     # 4. 掛載 DesktopController.list_installed_software 與 launch_application
     def _patched_list_installed_software(self, max_items: int = 300, query: str = "") -> List[Dict[str, Any]]:
@@ -1599,14 +1704,40 @@ def install_app_and_uia_hooks() -> None:
 
     # 5. 掛載 AccessibilityEngine 與 DesktopController 的 UIA 強化方法
     AccessibilityEngine._find_node_by_id_or_name = lambda self, query: find_best_node(self._cached_nodes, query, prefer_input=False)
-    AccessibilityEngine.dump_window_tree = lambda self, hwnd=0, max_depth=12, max_nodes=120: enhanced_dump_window_tree(
-        self, hwnd=hwnd, max_depth=max_depth, max_nodes=max_nodes
-    )
+    # 用名稱搜尋整棵樹（query）交給原本的版本（它會走遍整棵樹只列出符合的元件）；平常的瀏覽用強化版
+    _orig_dump = getattr(AccessibilityEngine, "_syntra_plain_dump", None) or AccessibilityEngine.dump_window_tree
+    AccessibilityEngine._syntra_plain_dump = _orig_dump
+
+    def _dump_window_tree(self, hwnd=0, max_depth=12, max_nodes=120, query=""):
+        if str(query or "").strip():
+            return _orig_dump(self, hwnd, max_depth, max_nodes, query)
+        return enhanced_dump_window_tree(self, hwnd=hwnd, max_depth=max_depth, max_nodes=max_nodes)
+
+    AccessibilityEngine.dump_window_tree = _dump_window_tree
 
     async def _patched_ui_invoke(self, element_id: str) -> Dict[str, Any]:
-        return await asyncio.to_thread(enhanced_invoke_element_by_id, self.accessibility, element_id, self)
+        from core.agent_cursor_controller import agent_cursor
+        from core.execution_engine import post_verifier
+
+        node = find_best_node(self.accessibility._cached_nodes, element_id, prefer_input=False)
+        if node and getattr(node, "rect", None):
+            agent_cursor.emit_uia_target(node.rect, action="無障礙觸發", name=node.name or node.control_type)
+        before_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
+        from core.desktop_controller import invoke_without_hanging
+        res = await invoke_without_hanging(enhanced_invoke_element_by_id, self.accessibility, element_id, self,
+                                           label=(getattr(node, "name", "") if node else element_id))
+        if res.get("ok") and not res.get("likely_modal_dialog"):
+            await asyncio.sleep(0.10)
+            after_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
+            res["verification"] = post_verifier.verify(before_snap, after_snap, action_name="ui_invoke")
+        return res
 
     async def _patched_ui_type(self, element_id: str, text: str, press_enter: bool = False) -> Dict[str, Any]:
+        from core.agent_cursor_controller import agent_cursor
+
+        node = find_best_node(self.accessibility._cached_nodes, element_id, prefer_input=True)
+        if node and getattr(node, "rect", None):
+            agent_cursor.emit_uia_target(node.rect, action="無障礙輸入", name=node.name or node.control_type)
         return await asyncio.to_thread(
             enhanced_set_element_value_by_id, self.accessibility, element_id, text, press_enter, self
         )
@@ -1799,6 +1930,7 @@ def install_model_router_hooks() -> None:
         has_image: bool = False,
         preferred: Optional[str] = None,
         difficulty: str = "LOCAL_CAPABLE",
+        **kwargs: Any,
     ) -> List[Dict[str, Any]]:
         migrate_deprecated_provider_models(self.api_manager)
         # 若 preferred 指向上線失敗的本機 Ollama 或已停用模型，自動轉為 auto_router
@@ -1815,6 +1947,7 @@ def install_model_router_hooks() -> None:
             has_image=has_image,
             preferred=eff_pref,
             difficulty=difficulty,
+            **kwargs,
         )
 
         # 過濾掉未啟動的 localhost 端點與已知 404/limit:0 熔斷模型

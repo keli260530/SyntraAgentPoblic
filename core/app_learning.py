@@ -25,19 +25,24 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import app_experience, app_playbooks
 
-_DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "app_learning"
+from core import runtime_paths as _rp_user  # 使用者資料一律放「文件\Syntra」，不放程式資料夾
+_DATA_DIR = _rp_user.writable_data_dir("app_learning")
 MAX_LESSONS_PER_APP = 60
 LESSON_SIMILARITY = 0.15     # 多像才把教訓拿出來提醒
 STUDY_SIMILARITY = 0.30      # 多像才算「同一件事失敗過」
 
 # 哪些工具的哪個參數是「軟體名稱」
 _APP_ARG = {"launch_application": "target", "type_in_app": "app", "open_file_in_app": "app",
+            "use_app_feature": "app", "find_app_feature": "app", "read_app_document": "app",
             "learn_app_ui": "app", "app_howto": "app", "read_app_help": "app", "research_app_howto": "app"}
 # 真的動手操作的工具（失敗才值得記成教訓；純觀察、查資料的不算）
 _ACTION_TOOLS = (set(app_experience._APP_TOOLS) - {"inspect_accessibility_tree"}) | {"computer_key", "computer_scroll",
                                                                                      "computer_drag"}
 # 這些失敗跟「會不會用這個軟體」無關，不記
-_NOT_A_LESSON = ("blocked_by_permission", "deferred_by_dnd", "免打擾", "使用者拒絕", "緊急停止", "kill switch")
+_NOT_A_LESSON = ("blocked_by_permission", "blocked_by_app_permission", "blocked_simulated_input",
+                 "protected_user_document", "deferred_by_dnd", "免打擾", "使用者拒絕", "緊急停止", "kill switch")
+# 被應用程式權限擋下是「設定」不是「做法錯」：權限之後可能打開，記成教訓會讓模型以後連試都不試
+_PERMISSION_ERROR_MARK = "中開啟，Syntra 不能以任何方式"
 _QUESTION_RE = re.compile(r"[?？]\s*$|請告訴我|請問|需要我.*嗎|請提供|請您|請再")
 
 GUIDE = (
@@ -161,9 +166,12 @@ def load_lessons(app: str, data_dir: Optional[Path] = None) -> List[Dict[str, An
     out = []
     for line in p.read_text(encoding="utf-8").splitlines():
         try:
-            out.append(json.loads(line))
+            item = json.loads(line)
         except Exception:
             continue
+        if _PERMISSION_ERROR_MARK in str(item.get("error", "")):
+            continue  # 以前誤記的權限阻擋（檔案保留不刪，只是不再當成教訓）
+        out.append(item)
     return out
 
 
@@ -212,8 +220,11 @@ def looks_unfinished(final_text: str, tool_steps: List[Dict[str, Any]]) -> bool:
 
 
 def record(user_message: str, tool_steps: List[Dict[str, Any]], final_ok: bool,
-           sanitize: Callable[[str], str] = lambda s: s, data_dir: Optional[Path] = None) -> Dict[str, Any]:
+           sanitize: Callable[[str], str] = lambda s: s, data_dir: Optional[Path] = None,
+           tainted: bool = False) -> Dict[str, Any]:
     """一輪結束時呼叫：登記用過的軟體、把失敗的做法記成教訓、成功時把相似的教訓標成已解決。"""
+    if app_experience.is_tainted_turn(tool_steps, tainted=tainted):
+        return {"app": None, "lessons": 0, "skipped_tainted": True}
     used = apps_from_steps(tool_steps)
     for _key, name in used:
         try:
@@ -378,6 +389,11 @@ def feedback(request: str, liked: bool, exp_dir: Optional[Path] = None, data_dir
             path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in keep), encoding="utf-8")
         elif path.exists():
             path.unlink()
+    try:  # 軟體功能的使用情境：👍 標成確認過；👎 刪掉（那次用的功能不是使用者要的）
+        from . import app_features
+        changed += app_features.judge_cases(request, liked)
+    except Exception:
+        pass
     return {"ok": True, "changed": changed, "liked": liked}
 
 

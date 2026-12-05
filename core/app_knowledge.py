@@ -24,7 +24,8 @@ from typing import Any, Dict, List, Optional
 from . import app_playbooks
 from .app_experience import similarity
 
-_DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "app_knowledge"
+from core import runtime_paths as _rp_user  # 使用者資料一律放「文件\Syntra」，不放程式資料夾
+_DATA_DIR = _rp_user.writable_data_dir("app_knowledge")
 MAX_NOTES_PER_APP = 60
 MAX_HELP_CHARS = 8_000
 

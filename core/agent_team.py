@@ -14,14 +14,65 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .agent_terminal import TerminalManager, terminal_manager
+from . import runtime_paths as _rp
 
 MAX_SPAWN_PER_TURN = 8       # 單一輪最多開幾個子代理（防止模型失控狂開）
+CLAIM_TTL_SEC = 2 * 3600     # 區塊認領多久沒更新就失效（代理忘了放掉也不會永遠卡住）
+
+_CLOSERS = set(")]};,")
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _region_ranges(lines: List[str], region: str) -> List[Tuple[int, int]]:
+    """把認領的區塊名稱（檔案裡實際出現的函式／類別／標題名稱，可用逗號、頓號隔開好幾個）
+    換成目前內容裡的行範圍（0 起算、含頭尾）。不分程式語言：
+    - Markdown 標題：到下一個同級或更上層的標題前；
+    - 其他：從那一行到下一個縮排相同或更淺的行前（結尾只有 } ) ] 的那一行算進來）。
+    名稱在檔案裡找不到（只是文字描述）就不算範圍，不會擋任何修改。"""
+    out: List[Tuple[int, int]] = []
+    for piece in (p.strip() for p in str(region or "").replace("，", ",").replace("、", ",").replace(";", ",").split(",")):
+        if len(piece) < 2:
+            continue
+        hits = [i for i, ln in enumerate(lines) if piece in ln]
+        if not hits:
+            continue
+        i = min(hits, key=lambda k: (_indent(lines[k]), k))   # 定義／標題通常縮排最淺
+        head = lines[i].lstrip(" \t")
+        end = len(lines) - 1
+        level = len(head) - len(head.lstrip("#"))
+        if 1 <= level <= 6 and head[level:level + 1] in (" ", "\t"):
+            for j in range(i + 1, len(lines)):
+                h = lines[j].lstrip(" \t")
+                lv = len(h) - len(h.lstrip("#"))
+                if 1 <= lv <= level and h[lv:lv + 1] in (" ", "\t"):
+                    end = j - 1
+                    break
+        else:
+            base = _indent(lines[i])
+            for j in range(i + 1, len(lines)):
+                s = lines[j].strip()
+                if not s or _indent(lines[j]) > base:
+                    continue
+                if _indent(lines[j]) == base and set(s) <= _CLOSERS:
+                    end = j
+                else:
+                    end = j - 1
+                break
+        while end > i and not lines[end].strip():
+            end -= 1
+        out.append((i, end))
+    return out
 WAIT_LIMIT_SECONDS = 900
 
 
@@ -40,7 +91,8 @@ def _ollama_runtime_ctx(model: str) -> Optional[int]:
         return hit[1]
     try:
         import httpx
-        data = httpx.get("http://127.0.0.1:11434/api/ps", timeout=1.5).json()
+        from core import runtime_paths as _rp
+        data = httpx.get(f"{_rp.ollama_base_url()}/api/ps", timeout=1.5).json()
         for m in data.get("models", []):
             if m.get("name") == model or m.get("model") == model:
                 n = int(m.get("context_length") or 0)
@@ -170,6 +222,11 @@ class AgentTeam:
         self._lock = threading.RLock()
         self._listeners: List[Callable[[str, Dict[str, Any]], None]] = []
         self._spawned_in_turn: Dict[str, int] = {}
+        # Antigravity 風格多代理共享看板 + 單檔互斥鎖 + 區塊認領 + 編輯日誌（讓多代理安全共修同一份檔案）
+        self._board: List[Dict[str, Any]] = []
+        self._claims: Dict[str, Dict[str, Any]] = {}          # "norm_path::region" -> {agent_id, name, path, region, note, ts}
+        self._edit_journal: List[Dict[str, Any]] = []         # [{agent_id, name, path, lines, summary, ts}]
+        self._file_locks: Dict[str, threading.RLock] = {}     # norm_path -> RLock
         # 由介面提供
         self._create: Optional[Callable[[Optional[str], str], Optional[str]]] = None
         self._ask: Optional[Callable[[str, str], bool]] = None
@@ -284,7 +341,8 @@ class AgentTeam:
         ma, mb = self.members.get(a), self.members.get(b)
         if not ma or not mb or a == b:
             return False
-        return ma.parent_id == b or mb.parent_id == a or self.terminals.is_linked(a, b)
+        same_parent_siblings = bool(ma.parent_id is not None and ma.parent_id == mb.parent_id)
+        return ma.parent_id == b or mb.parent_id == a or same_parent_siblings or self.terminals.is_linked(a, b)
 
     def contacts(self, agent_id: str) -> List[str]:
         return [x for x in self.members if self.can_talk(agent_id, x)]
@@ -353,11 +411,311 @@ class AgentTeam:
         m = self.members.get(agent_id)
         return m.usage if m else None
 
+    # ------------------------------------------------ Antigravity 風格共享協作看板與同檔鎖定共編
+    def _resolve_collab_path(self, raw_path: str) -> Path:
+        expanded = _rp.expand_path(raw_path)
+        p = Path(expanded)
+        if not p.is_absolute():
+            base = Path(self.terminals.default_cwd) if getattr(self.terminals, "default_cwd", None) else _rp.runtime_base_dir()
+            p = base / p
+        return p.resolve()
+
+    def _get_file_lock(self, resolved_path: Path) -> threading.RLock:
+        key = str(resolved_path).lower()
+        with self._lock:
+            lk = self._file_locks.get(key)
+            if lk is None:
+                lk = self._file_locks[key] = threading.RLock()
+            return lk
+
+    def board_post(
+        self,
+        agent_id: str,
+        message: str,
+        files: Optional[List[str]] = None,
+        region: str = "",
+        release: bool = False,
+    ) -> Dict[str, Any]:
+        """在團隊共享看板發佈進度／分工／區塊認領，讓所有隊友即時同步，避免重工或另開副本檔。
+        別人已經認領的區塊不會被搶走（回報衝突）；release=True 放掉自己在這些檔案上認領的區塊。"""
+        with self._lock:
+            name = self.members[agent_id].name if agent_id in self.members else agent_id
+            ts = time.strftime("%H:%M:%S")
+            norm_files = [str(f).strip() for f in (files or []) if str(f).strip()]
+            entry = {
+                "agent_id": agent_id,
+                "name": name,
+                "message": (message or "").strip()[:1500],
+                "files": norm_files,
+                "region": (region or "").strip()[:120],
+                "ts": ts,
+            }
+            self._board.append(entry)
+            self._board = self._board[-80:]
+
+            conflicts: List[Dict[str, Any]] = []
+            reg_key = entry["region"] or "shared"
+            for f in norm_files:
+                try:
+                    rp = self._resolve_collab_path(f)
+                    claim_k = f"{str(rp).lower()}::{reg_key.lower()}"
+                    if release:
+                        mine = [k for k, c in self._claims.items()
+                                if c.get("agent_id") == agent_id and c.get("path", "").lower() == str(rp).lower()
+                                and (not entry["region"] or k == claim_k)]
+                        for k in mine:
+                            self._claims.pop(k, None)
+                        continue
+                    prev = self._claims.get(claim_k)
+                    if (prev and prev.get("agent_id") != agent_id and reg_key != "shared"
+                            and time.time() - float(prev.get("t") or 0) < CLAIM_TTL_SEC):
+                        # 別人已經認領：不搶，回報衝突讓兩邊協調
+                        conflicts.append({"file": str(rp), "region": reg_key, "held_by": prev.get("name")})
+                        continue
+                    self._claims[claim_k] = {
+                        "agent_id": agent_id,
+                        "name": name,
+                        "path": str(rp),
+                        "region": reg_key,
+                        "note": entry["message"][:160],
+                        "ts": ts,
+                        "t": time.time(),
+                    }
+                except Exception:
+                    continue
+        self._emit("board_updated", entry=entry)
+        return {"ok": True, "posted": entry, "claim_conflicts": conflicts}
+
+    def board_read(self, limit: int = 20) -> Dict[str, Any]:
+        lim = max(1, min(int(limit or 20), 60))
+        with self._lock:
+            return {
+                "ok": True,
+                "posts": list(self._board[-lim:]),
+                "claims": list(self._claims.values())[-30:],
+                "recent_edits": list(self._edit_journal[-lim:]),
+            }
+
+    def board_context_text(self, limit: int = 12) -> str:
+        snap = self.board_read(limit=limit)
+        parts: List[str] = []
+        if snap["claims"]:
+            lines = ["[目前多代理檔案／區塊分工認領]"]
+            for c in snap["claims"][-10:]:
+                lines.append(f"- {c['name']} 負責 `{c['path']}`（區塊：{c['region']}）— {c['note']}")
+            parts.append("\n".join(lines))
+        if snap["recent_edits"]:
+            lines = ["[最近同檔修改紀錄（請勿另開新檔，改檔前先重讀最新版）]"]
+            for e in snap["recent_edits"][-8:]:
+                lines.append(f"- [{e['ts']}] {e['name']} 修改 `{e['path']}` ({e['lines']})：{e['summary']}")
+            parts.append("\n".join(lines))
+        if snap["posts"]:
+            lines = ["[共享看板最新訊息]"]
+            for p in snap["posts"][-6:]:
+                lines.append(f"- [{p['ts']}] {p['name']}：{p['message'][:200]}")
+            parts.append("\n".join(lines))
+        return "\n".join(parts)
+
+    def _region_owner_conflict(self, agent_id: str, path: str, content: str, target: str,
+                               old_line_cnt: int, replace_all: bool) -> Optional[Dict[str, Any]]:
+        """要改的行和「別的代理認領、仍有效」的區塊重疊 → 回傳那筆認領；沒衝突回傳 None。
+        自己也認領了、且自己的區塊比較小又完整包住這次修改（例如別人認領整個類別、我認領其中一個方法）時放行。"""
+        low = path.lower()
+        now = time.time()
+        with self._lock:
+            claims = [dict(c) for c in self._claims.values()
+                      if c.get("path", "").lower() == low and now - float(c.get("t") or 0) < CLAIM_TTL_SEC
+                      and c.get("region") not in ("shared", "assigned")]
+        others = [c for c in claims if c.get("agent_id") != agent_id]
+        if not others:
+            return None
+        lines = content.split("\n")
+        edits: List[Tuple[int, int]] = []
+        pos = 0
+        while True:
+            idx = content.find(target, pos)
+            if idx < 0:
+                break
+            s = content.count("\n", 0, idx)
+            edits.append((s, s + old_line_cnt - 1))
+            if not replace_all:
+                break
+            pos = idx + len(target)
+        mine = [r for c in claims if c.get("agent_id") == agent_id for r in _region_ranges(lines, c["region"])]
+        for c in others:
+            for (rs, re_) in _region_ranges(lines, c["region"]):
+                for (es, ee) in edits:
+                    if es > re_ or ee < rs:
+                        continue
+                    if any(ms <= es and ee <= me and (me - ms) < (re_ - rs) for ms, me in mine):
+                        continue
+                    return {"name": c.get("name", "隊友"), "region": c["region"], "lines": f"L{rs + 1}-L{re_ + 1}"}
+        return None
+
+    def edit_file_in_place(
+        self,
+        agent_id: str,
+        path: str,
+        target: str,
+        replacement: str,
+        *,
+        replace_all: bool = False,
+        summary: str = "",
+        security_guard: Any = None,
+    ) -> Dict[str, Any]:
+        """
+        多代理原子化原地共編（對標 Antigravity edit_file + 單檔互斥鎖）：
+        - 直接修改既有目標檔案的指定區塊，絕不整檔覆寫、絕不另開副本檔。
+        - 鎖內即時讀取磁碟最新版；若隊友剛改過同一區塊導致 target 不符，明確回傳衝突與最新紀錄供重讀合併。
+        """
+        if not path or not str(path).strip():
+            return {"ok": False, "error": "必須提供目標檔案 path。"}
+        if not target:
+            return {"ok": False, "error": "target 不可為空；請提供要替換的既有原文片段（含足夠前後文確保唯一）。"}
+
+        rp = self._resolve_collab_path(path)
+        low_path = str(rp).lower()
+        if any(low_path.startswith(pfx) for pfx in _rp.system_protected_prefixes(include_program_data=True)):
+            return {"ok": False, "error": "安全攔截：不允許修改作業系統或程式安裝目錄檔案。"}
+        if security_guard is not None and hasattr(security_guard, "is_sensitive_path"):
+            sens, s_why = security_guard.is_sensitive_path(str(rp))
+            if sens:
+                return {"ok": False, "error": f"❌ [資安防護] 拒絕修改敏感設定檔：{s_why}"}
+        if not rp.is_file():
+            return {
+                "ok": False,
+                "error": f"找不到既有檔案：{rp}。team_edit_file 專用於原地修改既有檔案；若確定要建立全新檔案才用 write_text_file。",
+            }
+
+        file_lock = self._get_file_lock(rp)
+        with file_lock:
+            try:
+                raw_bytes = rp.read_bytes()
+            except OSError as e:
+                return {"ok": False, "error": f"讀取檔案失敗：{e}"}
+
+            # 保留原本換行風格（CRLF / LF）與 UTF-8 編碼
+            uses_crlf = b"\r\n" in raw_bytes
+            try:
+                content = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                content = raw_bytes.decode("utf-8", errors="replace")
+
+            norm_content = content.replace("\r\n", "\n")
+            norm_target = target.replace("\r\n", "\n")
+            norm_repl = replacement.replace("\r\n", "\n")
+
+            count = norm_content.count(norm_target)
+            with self._lock:
+                recent_on_file = [
+                    e for e in self._edit_journal[-20:]
+                    if e.get("path", "").lower() == low_path
+                ][-5:]
+
+            if count == 0:
+                return {
+                    "ok": False,
+                    "conflict": True,
+                    "path": str(rp),
+                    "error": "目標片段與磁碟最新內容不符（可能已被其他代理修改或縮排不同）。",
+                    "recent_edits_on_file": recent_on_file,
+                    "hint": "請先呼叫 read_local_file 重新讀取此檔案最新內容，再用最新原文呼叫 team_edit_file 合併修改，嚴禁另開新檔！",
+                }
+            if count > 1 and not replace_all:
+                # 回報所有出現行號，讓代理補上前幾行上下文做精準唯一替換
+                lines_hit: List[int] = []
+                pos = 0
+                while True:
+                    idx = norm_content.find(norm_target, pos)
+                    if idx < 0:
+                        break
+                    lines_hit.append(norm_content.count("\n", 0, idx) + 1)
+                    pos = idx + len(norm_target)
+                return {
+                    "ok": False,
+                    "ambiguous": True,
+                    "path": str(rp),
+                    "matches": count,
+                    "match_lines": lines_hit[:10],
+                    "error": f"目標片段在檔案中出現 {count} 次（行號：{lines_hit[:10]}），請多包含前後幾行上下文使 target 唯一，或設 replace_all=true。",
+                }
+
+            first_idx = norm_content.find(norm_target)
+            start_line = norm_content.count("\n", 0, first_idx) + 1
+            old_line_cnt = norm_target.count("\n") + 1
+
+            # 區塊認領：要改的行落在隊友認領的函式／類別／標題範圍內就不寫，請它找負責的人
+            owned = self._region_owner_conflict(agent_id, str(rp), norm_content, norm_target,
+                                                old_line_cnt, replace_all)
+            if owned is not None:
+                return {
+                    "ok": False,
+                    "region_owned": True,
+                    "path": str(rp),
+                    "held_by": owned["name"],
+                    "region": owned["region"],
+                    "lines": owned["lines"],
+                    "error": f"這段（{owned['lines']}）在「{owned['name']}」認領的區塊「{owned['region']}」裡，沒有修改。",
+                    "hint": f"請用 send_to_agent 請「{owned['name']}」修改，或先協調；只改你自己負責的區塊。",
+                }
+            new_line_cnt = norm_repl.count("\n") + 1
+            end_line = start_line + new_line_cnt - 1
+
+            updated_norm = (
+                norm_content.replace(norm_target, norm_repl)
+                if replace_all
+                else norm_content.replace(norm_target, norm_repl, 1)
+            )
+            final_text = updated_norm.replace("\n", "\r\n") if uses_crlf else updated_norm
+
+            tmp_path = rp.with_name(f".{rp.name}.syntra_tmp_{os.getpid()}_{threading.get_ident()}")
+            try:
+                tmp_path.write_bytes(final_text.encode("utf-8"))
+                os.replace(tmp_path, rp)
+            except OSError as e:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return {"ok": False, "error": f"原子寫入檔案失敗：{e}"}
+
+            with self._lock:
+                name = self.members[agent_id].name if agent_id in self.members else agent_id
+                journal_item = {
+                    "agent_id": agent_id,
+                    "name": name,
+                    "path": str(rp),
+                    "lines": f"L{start_line}-L{end_line}",
+                    "delta": f"+{new_line_cnt}/-{old_line_cnt}",
+                    "summary": (summary or f"原地更新 {rp.name} (L{start_line}-L{end_line})")[:160],
+                    "ts": time.strftime("%H:%M:%S"),
+                }
+                self._edit_journal.append(journal_item)
+                self._edit_journal = self._edit_journal[-120:]
+
+        self._emit("file_edited", edit=journal_item)
+        return {
+            "ok": True,
+            "path": str(rp),
+            "lines": journal_item["lines"],
+            "delta": journal_item["delta"],
+            "replacements": count if replace_all else 1,
+            "other_recent_edits": [e for e in recent_on_file if e.get("agent_id") != agent_id],
+        }
+
     # ------------------------------------------------ 協作動作
     def begin_turn(self, agent_id: str):
         self._spawned_in_turn[agent_id] = 0
 
-    def spawn(self, parent_id: str, name: str, task: str) -> Dict[str, Any]:
+    def spawn(
+        self,
+        parent_id: str,
+        name: str,
+        task: str,
+        *,
+        target_files: Optional[List[str]] = None,
+        ownership: str = "",
+    ) -> Dict[str, Any]:
         if self._create is None or self._ask is None:
             return {"ok": False, "error": "目前環境不支援子代理"}
         if not self.is_main(parent_id):
@@ -370,12 +728,34 @@ class AgentTeam:
             return {"ok": False, "error": "建立子代理失敗"}
         self._spawned_in_turn[parent_id] = n + 1
         parent_name = self.members.get(parent_id).name if parent_id in self.members else "主代理"
-        prompt = (f"[你是 {parent_name} 開的子代理「{name}」。完成下面的工作後，直接給出精簡、可交付的結果；"
-                  f"需要回報進度或提問時可用 send_to_agent 傳給 {parent_name}。]\n\n{task}")
+
+        clean_files = [str(f).strip() for f in (target_files or []) if str(f).strip()]
+        clean_owner = (ownership or "").strip()
+        if clean_files or clean_owner:
+            self.board_post(
+                child,
+                f"由 {parent_name} 指派負責：{clean_owner or task[:120]}",
+                files=clean_files,
+                region=clean_owner or "assigned",
+            )
+
+        scope_block = ""
+        if clean_files or clean_owner:
+            scope_block = (
+                f"\n【你負責的共用檔案與區塊】\n"
+                f"- 目標檔案：{', '.join(clean_files) if clean_files else '依任務說明'}\n"
+                f"- 負責區塊：{clean_owner or '依任務說明'}\n"
+                f"- 請直接以 `team_edit_file` 原地修改上述同一份檔案，嚴禁另開 `*_v2` / `*_new` 副本檔！\n"
+            )
+        prompt = (
+            f"[你是 {parent_name} 開的子代理「{name}」。完成下面的工作後，直接給出精簡、可交付的結果；"
+            f"需要回報進度或與同隊兄弟子代理協調同一份檔案時，可用 `board_read` / `board_post` 或 `send_to_agent`。]"
+            f"{scope_block}\n\n{task}"
+        )
         sent = self._ask(child, prompt)
         self._emit("spawned", parent_id=parent_id, agent_id=child)
-        return {"ok": bool(sent), "agent_id": child, "name": name,
-                "note": "子代理已在背景開始工作；用 wait_subagents 等結果"}
+        return {"ok": bool(sent), "agent_id": child, "name": name, "target_files": clean_files, "ownership": clean_owner,
+                "note": "子代理已在背景開始工作（已登記共享看板分工）；用 wait_subagents 等結果"}
 
     async def wait(self, agent_ids: List[str], timeout: float) -> Dict[str, Any]:
         if self._status is None:
@@ -439,19 +819,50 @@ TOOL_SPECS: List[Dict[str, Any]] = [
          "timeout": {"type": "integer", "description": "秒數上限，預設 120，最多 900"}},
          "required": ["command"]}},
     {"name": "spawn_subagent",
-     "description": "（只有主代理能用）開一個子代理在背景平行處理一件獨立的工作，例如把大任務拆成幾份同時做。"
-                    "子代理有自己的對話與終端；開完用 wait_subagents 收結果。",
+     "description": "（只有主代理能用）開一個子代理在背景平行處理工作，支援多名子代理安全共修同一份檔案的不同區塊。"
+                    "請在 target_files 與 ownership 明確標註該子代理負責的檔案與函式／區塊，嚴禁讓子代理各自另開副本檔；開完用 wait_subagents 收結果。",
      "parameters": {"type": "object", "properties": {
-         "name": {"type": "string", "description": "子代理的名字，例如「測試員」「資料查詢」"},
-         "task": {"type": "string", "description": "交給它的完整工作說明（它看不到你的對話，要寫清楚）"}},
+         "name": {"type": "string", "description": "子代理的名字，例如「前端修補」「測試員」"},
+         "task": {"type": "string", "description": "交給它的完整工作說明（它看不到你的對話，要寫清楚）"},
+         "target_files": {"type": "array", "items": {"type": "string"}, "description": "目標要原地修改的檔案路徑清單（可與其他子代理共用同一檔）"},
+         "ownership": {"type": "string", "description": "此子代理負責的函式、類別或區塊範圍（例：'parse_args 與驗證區塊'）"}},
          "required": ["name", "task"]}},
+    {"name": "team_edit_file",
+     "description": "【多代理同檔原地精準修改首選】對既有檔案執行原子化區塊替換（內建單檔互斥鎖、保留原本換行格式、自動寫入共享看板紀錄）。"
+                    "多位代理可安全合修同一份檔案的不同區塊；若隊友剛改過同一段會回傳衝突提示，請重讀最新版合併，絕不可另開 *_v2 / *_new 副本檔。",
+     "parameters": {"type": "object", "properties": {
+         "path": {"type": "string", "description": "既有目標檔案路徑（支援相對路徑與環境變數）"},
+         "target": {"type": "string", "description": "檔案中要被替換的精確原文區塊（含足夠前後文確保唯一）"},
+         "replacement": {"type": "string", "description": "替換後的新內容"},
+         "replace_all": {"type": "boolean", "description": "是否替換全部符合處，預設 false"},
+         "summary": {"type": "string", "description": "簡述這次修改內容，會自動登記至共享看板讓隊友看到"}},
+         "required": ["path", "target", "replacement"]}},
+    {"name": "board_post",
+     "description": "在多代理共享協作看板公告進度、分工認領或修改結果，讓主代理與同隊兄弟子代理即時同步。",
+     "parameters": {"type": "object", "properties": {
+         "message": {"type": "string", "description": "要同步給團隊的簡潔訊息"},
+         "files": {"type": "array", "items": {"type": "string"}, "description": "相關檔案路徑（可選）"},
+         "region": {"type": "string", "description": "認領的區塊：填檔案裡實際出現的函式／類別／標題名稱（可用逗號隔開好幾個）。"
+                                                     "認領後隊友用 team_edit_file 改到這個範圍會被擋下；別人已認領的不會被你搶走"},
+         "release": {"type": "boolean", "description": "true＝做完了，放掉自己在 files 上認領的區塊（有填 region 就只放那一個）"}},
+         "required": ["message"]}},
+    {"name": "board_read",
+     "description": "讀取多代理共享協作看板，查看目前各代理認領的檔案／區塊、隊友最近修改的行段與最新訊息。",
+     "parameters": {"type": "object", "properties": {
+         "limit": {"type": "integer", "description": "回傳筆數上限，預設 20"}}}},
     {"name": "wait_subagents",
      "description": "等待子代理完成並取回它們的最終結果。",
      "parameters": {"type": "object", "properties": {
          "agent_ids": {"type": "array", "items": {"type": "string"}, "description": "spawn_subagent 回傳的 agent_id；省略代表全部子代理"},
          "timeout": {"type": "integer", "description": "最多等幾秒，預設 300"}}}},
+    {"name": "wait_teammate",
+     "description": "在多代理同時協作時，等待第 step 步（從 1 開始）的隊友完成工作並取得它交接的視窗／檔案與成果（例如等第 1 步先把軟體打開）。",
+     "parameters": {"type": "object", "properties": {
+         "step": {"type": "integer", "description": "要等待的協作步驟編號（從 1 開始，例如 1 代表等第 1 步的隊友）"},
+         "timeout": {"type": "integer", "description": "最多等幾秒，預設 300"}},
+         "required": ["step"]}},
     {"name": "send_to_agent",
-     "description": "傳訊息給另一個代理（自己的主代理／子代理，或被使用者拖線串起來的代理），對方會收到並處理。",
+     "description": "傳訊息給另一個代理（自己的主代理／子代理、同隊兄弟子代理，或被使用者拖線串起來的代理），對方會收到並處理。",
      "parameters": {"type": "object", "properties": {
          "to": {"type": "string", "description": "對方的名字或 agent_id"},
          "message": {"type": "string"}},
@@ -461,7 +872,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
      "parameters": {"type": "object", "properties": {}}},
 ]
 TOOL_NAMES = {t["name"] for t in TOOL_SPECS}
-READ_ONLY = {"list_team"}
+READ_ONLY = {"list_team", "board_read", "wait_teammate"}
 
 
 async def run_tool(name: str, args: Dict[str, Any], brain, session_id: str) -> Tuple[str, Optional[str]]:
@@ -492,12 +903,57 @@ async def run_tool(name: str, args: Dict[str, Any], brain, session_id: str) -> T
                 res["output"] = sec.sanitize_secrets(str(res.get("output", "")))
             return out(res)
         if name == "spawn_subagent":
-            return out(team.spawn(aid, str(args.get("name", "子代理"))[:30], str(args.get("task", ""))))
+            return out(team.spawn(
+                aid,
+                str(args.get("name", "子代理"))[:30],
+                str(args.get("task", "")),
+                target_files=list(args.get("target_files") or []),
+                ownership=str(args.get("ownership") or ""),
+            ))
+        if name == "team_edit_file":
+            sec = getattr(brain, "security_guard", None)
+            path_arg = str(args.get("path") or "")
+            summary_arg = str(args.get("summary") or "")
+            if sec is not None and getattr(sec, "execution_mode", "default") not in ("auto", "turbo"):
+                approved, msg = await sec.request_user_approval(
+                    risk_level="MEDIUM",
+                    title=f"多代理原地修改檔案：{Path(path_arg).name or path_arg}",
+                    reason=summary_arg or f"原地更新 {path_arg}",
+                    action_payload={"action": "team_edit_file", "path": path_arg, "summary": summary_arg},
+                )
+                if not approved:
+                    return out({"ok": False, "blocked_by_security": True, "error": msg})
+            return out(team.edit_file_in_place(
+                aid,
+                path_arg,
+                str(args.get("target") or ""),
+                str(args.get("replacement") or ""),
+                replace_all=bool(args.get("replace_all", False)),
+                summary=summary_arg,
+                security_guard=sec,
+            ))
+        if name == "board_post":
+            return out(team.board_post(
+                aid,
+                str(args.get("message") or ""),
+                files=list(args.get("files") or []),
+                region=str(args.get("region") or ""),
+                release=bool(args.get("release", False)),
+            ))
+        if name == "board_read":
+            return out(team.board_read(limit=int(args.get("limit") or 20)))
         if name == "wait_subagents":
             ids = [team.resolve(str(x), aid) or str(x) for x in (args.get("agent_ids") or [])] or team.children(aid)
             if not ids:
                 return out({"ok": False, "error": "你目前沒有子代理"})
             return out(await team.wait(ids, float(args.get("timeout") or 300)))
+        if name == "wait_teammate":
+            from . import team_dispatch as _td
+            return out(await _td.wait_teammate(
+                aid,
+                int(args.get("step") or 1),
+                timeout=float(args.get("timeout") or 300),
+            ))
         if name == "send_to_agent":
             to = team.resolve(str(args.get("to", "")), aid)
             if to is None:

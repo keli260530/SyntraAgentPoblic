@@ -68,10 +68,10 @@ class SemanticClipboardClassifier:
             }
 
         # 4. 偵測 cURL / 網路指令
-        if text.startswith("curl ") or text.startswith("http://") or text.startswith("https://"):
+        if text.startswith("curl "):
             return {
                 "type": "http_request",
-                "url_preview": text.split()[1] if text.startswith("curl") else text,
+                "url_preview": next((w.strip("'\"") for w in text.split()[1:] if "://" in w), ""),
                 "suggestion": "已偵測到網路端點，可一鍵轉換為 Python requests 代碼。"
             }
 
@@ -142,14 +142,59 @@ class SemanticClipboardListener:
             return 0
         return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
 
+    # 密碼管理器（1Password、Bitwarden、KeePass…）複製密碼時會附上的隱私旗標
+    _PRIVACY_FORMATS = ("ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore")
+    _HISTORY_FORMATS = ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard")
+
+    @classmethod
+    def is_private_clipboard(cls) -> bool:
+        """剪貼簿內容是否被來源程式標成「不要讓監聽程式處理」。不需開啟剪貼簿就能查。"""
+        try:
+            for name in cls._PRIVACY_FORMATS:
+                fmt = win32clipboard.RegisterClipboardFormat(name)
+                if fmt and win32clipboard.IsClipboardFormatAvailable(fmt):
+                    return True
+        except Exception:
+            return True   # 查不到就當作機密，寧可不處理
+        return False
+
+    @staticmethod
+    def is_own_clipboard() -> bool:
+        """剪貼簿內容是不是 Syntra 自己放的（避免自己複製→自己跳提示的迴圈）。"""
+        try:
+            import ctypes
+            import os
+            owner = ctypes.windll.user32.GetClipboardOwner()
+            if not owner:
+                return False
+            pid = ctypes.c_ulong(0)
+            ctypes.windll.user32.GetWindowThreadProcessId(owner, ctypes.byref(pid))
+            return pid.value == os.getpid()
+        except Exception:
+            return False
+
+    @staticmethod
+    def looks_like_secret(text: str) -> bool:
+        """單一段高亂度字串（密碼、金鑰、Token）不做任何分析。"""
+        t = text.strip()
+        if not t or any(c.isspace() for c in t) or len(t) > 200:
+            return False
+        if re.match(r"^(sk-|ghp_|gho_|xox[bap]-|AKIA|AIza|eyJ)[A-Za-z0-9_\-\.]{8,}", t):
+            return True
+        classes = sum(bool(re.search(p, t)) for p in (r"[a-z]", r"[A-Z]", r"[0-9]", r"[^A-Za-z0-9]"))
+        return len(t) >= 8 and classes >= 3 and not re.match(r"^https?://", t)
+
     def _handle_clipboard_change(self):
+        if self.is_own_clipboard() or self.is_private_clipboard():
+            return
         text = self._get_clipboard_text()
-        if not text:
+        if not text or self.looks_like_secret(text):
             return
 
         insight = SemanticClipboardClassifier.classify(text)
         insight["raw_length"] = len(text)
-        self.latest_insight = insight
+        insight["text"] = text
+        self.latest_insight = {k: v for k, v in insight.items() if k != "text"}
 
         # 若是高價值型別（錯誤日誌、結構化資料），觸發回呼
         if insight.get("type") in ["error_traceback", "json_data", "sql_query", "http_request", "git_diff"]:
@@ -163,6 +208,17 @@ class SemanticClipboardListener:
         for _ in range(3):
             try:
                 win32clipboard.OpenClipboard()
+                # Windows 剪貼簿歷程的隱私旗標：值為 0 代表來源要求不要被記錄／處理
+                for name in self._HISTORY_FORMATS:
+                    try:
+                        fmt = win32clipboard.RegisterClipboardFormat(name)
+                        if fmt and win32clipboard.IsClipboardFormatAvailable(fmt):
+                            raw = win32clipboard.GetClipboardData(fmt)
+                            if isinstance(raw, (bytes, bytearray)) and len(raw) >= 4 and int.from_bytes(raw[:4], "little") == 0:
+                                win32clipboard.CloseClipboard()
+                                return None
+                    except Exception:
+                        pass
                 if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
                     data = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
                     win32clipboard.CloseClipboard()

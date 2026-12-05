@@ -6,6 +6,8 @@
       "幫我想一個生日祝福", "這句英文怎麼翻譯", "講個笑話", "推薦一本好書", "遞迴是什麼意思",
       "幫我把這段話改得更禮貌", "寫一首關於秋天的詩", "python 的 list 跟 tuple 差在哪", "哈哈好喔", "剛剛那個再說一次"
     ],
+    "list_credentials": ["幫我登入公司信箱", "用我存的帳號登入這個網站", "我有哪些帳密可以用", "幫我登入 Steam", "用帳密庫的資料登入"],
+    "fill_credential": ["把密碼填進去", "幫我把帳號填到登入框", "填入信用卡卡號", "幫我輸入我的密碼", "結帳頁幫我填卡號和到期日"],
     "inspect_accessibility_tree": [
       "看一下這個視窗裡有哪些按鈕", "列出記事本視窗的所有控制項", "這個程式的介面有哪些欄位可以填",
       "找出設定視窗裡的輸入框", "分析一下這個軟體的介面結構", "這個對話框上面有什麼選項", "幫我看這個 app 的選單有哪些"
@@ -61,10 +63,20 @@
       "開啟 discord", "打開 excel"
     ],
     "run_background_shell": [
-      "跑一下 pytest", "執行 git status", "幫我用 powershell 看這個資料夾有哪些檔案", "跑 python main.py 看有沒有錯",
-      "幫我 pip install requests", "檢查這個 py 檔語法有沒有錯", "看一下 git log 最近五筆", "幫我跑測試",
+      "跑一下 pytest", "幫我用 powershell 看這個資料夾有哪些檔案", "跑 python main.py 看有沒有錯",
+      "幫我 pip install requests", "檢查這個 py 檔語法有沒有錯", "幫我跑測試",
       "查一下我的 ip 位址", "看現在磁碟剩多少空間", "執行 npm run build"
     ],
+    "git_status": ["執行 git status", "看 git 狀態", "這個專案有哪些檔案還沒提交", "現在在哪個分支", "repo 有沒有改過的檔案"],
+    "git_diff": ["看我改了什麼", "git diff 給我看", "這次修改的差異", "看已暫存的修改內容", "這個檔案改了哪幾行"],
+    "git_log": ["看一下 git log 最近五筆", "最近的提交紀錄", "誰最後改了這個檔案", "列出最近十個 commit"],
+    "git_commit": ["幫我 commit", "把修改提交起來，訊息寫修正登入錯誤", "全部加進去然後提交", "git commit 這些檔案"],
+    "git_pull": ["git pull 一下", "從遠端拉最新版本", "更新專案到最新", "同步遠端的修改"],
+    "git_push": ["幫我 push", "推到 github", "把提交推上去遠端", "git push 到 origin main"],
+    "create_custom_tool": ["把這個步驟做成一個工具以後直接用", "幫我建立一個工具專門轉檔", "這件事常做，包成工具", "做一個自訂指令工具"],
+    "list_custom_tools": ["我有哪些自訂工具", "列出你自己做的工具", "之前建立的工具有哪些"],
+    "run_custom_tool": ["用之前做的那個工具處理下載資料夾", "執行自訂工具", "跑一下我們做的轉檔工具"],
+    "delete_custom_tool": ["刪掉那個自訂工具", "不要這個自造工具了"],
     "run_linux_shell": [
       "用 grep 找專案裡所有的 TODO", "用 linux 指令列出檔案 ls -la", "用 find 找出所有 py 檔", "用 wc 算這個檔案幾行",
       "用 bash 跑這個腳本", "cat 一下 readme", "用 sed 把檔案裡的 foo 換成 bar", "grep -rn error ."
@@ -108,9 +120,13 @@
     "list_installed_skills": [
       "我有哪些技能", "列出已安裝的 skill", "現在有什麼技能可以用", "技能清單給我看", "裝了哪些技能模組"
     ],
-    "browser_navigate": [
+    "open_url_for_user": [
       "用瀏覽器打開 youtube", "開啟這個網站 github.com", "幫我連到 google 首頁", "瀏覽器前往蝦皮", "打開 facebook 網頁",
-      "幫我開 chatgpt 的網站", "去 pchome 網站"
+      "幫我開 chatgpt 的網站", "去 pchome 網站", "幫我打開 pchome 我想購物", "打開 momo 我想逛逛", "開網站給我看"
+    ],
+    "browser_navigate": [
+      "幫我到這個網站讀一下內容", "去官網看規格是多少", "上那個網頁查一下價格告訴我", "到網站上找出聯絡電話",
+      "幫我看網頁裡寫了什麼"
     ],
     "browser_screenshot": [
       "截一張現在網頁的圖", "看一下瀏覽器現在的畫面", "網頁現在長怎樣截圖給我", "幫我看網頁渲染出來的樣子"
@@ -202,9 +218,55 @@
     ],
     "computer_wait": [
       "等它載入完", "等三秒再繼續", "先等一下讓程式開好", "等網頁跑完", "稍等幾秒再看"
+    ],
+    "ghost_launch_app": [
+      "在幽靈桌面打開程式不要吵我打遊戲", "背景開啟軟體不要搶我的滑鼠焦點", "我在看影片幫我在隱藏桌面跑這個軟體",
+      "用虛擬桌面隔離開啟不要跳出視窗", "在第二個背景桌面啟動軟體並串流預覽"
+    ],
+    "ghost_list_windows": [
+      "看一下幽靈桌面開著哪些視窗", "列出背景隔離桌面的所有程式視窗", "隱藏桌面裡有什麼視窗在跑"
+    ],
+    "ghost_inspect_window": [
+      "檢查幽靈桌面那個視窗的畫面與按鈕", "看一下背景隱藏桌面的視窗長什麼樣", "讀取幽靈桌面視窗的元件結構與截圖"
+    ],
+    "ghost_click": [
+      "在幽靈桌面視窗裡按下那個按鈕", "不要動我的滑鼠在背景桌面點擊", "點擊隱藏桌面視窗裡的座標"
+    ],
+    "ghost_type": [
+      "在幽靈桌面的視窗裡輸入這段文字", "不要動我的剪貼簿在背景桌面打字", "在隱藏桌面程式的輸入框填字"
+    ],
+    "ghost_close_app": [
+      "把幽靈桌面裡開的那個視窗關掉", "結束隱藏桌面裡的背景程式", "關閉幽靈桌面的軟體"
+    ],
+    "read_app_document": [
+      "那我現在開著檔案程式哪裡有問題", "幫我查看我現在vscode程式問題", "看我現在開著的程式哪裡寫錯",
+      "讀出目前開著的檔案內容看看哪裡有 bug", "檢查我現在編輯器開著的那支程式", "幫我看目前開啟的文件哪裡有問題",
+      "讀一下 word 目前開著的文件表格數據", "看看我現在開著的檔案寫了什麼"
+    ],
+    "app_howto": [
+      "這個軟體怎麼匯出檔案", "查詢某個軟體的操作步驟與快捷鍵", "這個程式要怎麼做某件事"
+    ],
+    "learn_app_ui": [
+      "探索這個剛打開的軟體有哪些選單與按鈕", "學習目前視窗的功能地圖", "認識一下這個軟體的介面按鈕"
+    ],
+    "find_app_feature": [
+      "找一下這個軟體裡插入折線圖的功能在哪", "在軟體功能目錄找匯出 PDF", "這個軟體的加頁碼功能在哪個分頁"
+    ],
+    "use_app_feature": [
+      "打開軟體內建的插入表格功能", "啟用剛剛找到的那個選單功能", "幫我點開這個軟體的匯出設定功能"
+    ],
+    "manage_files": [
+      "把這些 PDF 搬到新資料夾", "幫我把檔案改名", "建立一個資料夾", "刪除資料夾裡的暫存檔", "複製這個檔案到桌面",
+      "整理下載資料夾把圖片移到圖片資料夾"
+    ],
+    "write_text_file": [
+      "在桌面建立一個 python 檔並寫入程式碼", "幫我新增一個檔案把這段內容存起來並打開", "寫入文字檔到指定路徑",
+      "把這份企劃書輸出成 PDF", "做一份 16:9 的簡報 PDF 存到資料夾", "把 markdown 轉成 pdf 檔"
     ]
   },
   "multi": [
+    {"text": "那我現在開著檔案程式哪裡有問題", "tools": ["list_windows", "read_app_document", "read_local_file"]},
+    {"text": "幫我查看我現在vscode程式問題並告訴我怎麼修", "tools": ["list_windows", "read_app_document", "read_local_file", "search_local_files"]},
     {"text": "打開記事本然後輸入今天的待辦事項", "tools": ["launch_application", "inspect_accessibility_tree", "ui_type"]},
     {"text": "開 chrome 搜尋台北美食", "tools": ["browser_navigate", "browser_type"]},
     {"text": "上網查這個錯誤然後幫我修程式", "tools": ["web_search", "read_local_file", "run_background_shell"]},
@@ -217,9 +279,10 @@
     {"text": "到那個網站登入然後截圖給我看", "tools": ["browser_navigate", "browser_click", "browser_screenshot"]},
     {"text": "幫我看新信，重要的加到日曆", "tools": ["gmail_list_messages", "gmail_read_message", "gcalendar_create_event"]},
     {"text": "讀這份筆記檔然後記住裡面的重點", "tools": ["read_local_file", "memory_save"]},
-    {"text": "看 git 狀態然後用 discord 告訴我", "tools": ["run_background_shell", "notify_discord"]},
+    {"text": "看 git 狀態然後用 discord 告訴我", "tools": ["git_status", "notify_discord"]},
     {"text": "在畫面上找到播放鍵點下去", "tools": ["capture_desktop_screen", "click_screen"]},
     {"text": "有沒有裝 line？有的話幫我打開", "tools": ["list_installed_software", "launch_application"]},
-    {"text": "把試算表的數字整理成報告寄給主管", "tools": ["gsheets_action", "gmail_send_message"]}
+    {"text": "把試算表的數字整理成報告寄給主管", "tools": ["gsheets_action", "gmail_send_message"]},
+    {"text": "幫我登入這個網站", "tools": ["list_credentials", "list_windows", "inspect_accessibility_tree", "ui_click", "fill_credential"]}
   ]
 }

@@ -42,6 +42,7 @@ from PyQt5.QtGui import QColor, QCursor, QFont, QIcon, QPainter, QPainterPath, Q
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -152,11 +153,16 @@ KNOWN_LEGITIMATE_PROCESSES: Set[str] = {
     "ctfmon.exe",
 }
 
-WINDOWS_SYSTEM_PROTECTED_PREFIXES = (
-    r"c:\windows",
-    r"c:\program files\windowsapps",
-    r"c:\programdata\microsoft\windows defender",
-)
+def _build_windows_system_protected_prefixes() -> Tuple[str, ...]:
+    from core import runtime_paths as _rp
+    items = [str(_rp.system_root()).rstrip("\\/").lower()]
+    for pf in _rp.program_files_dirs():
+        items.append(str(pf / "WindowsApps").rstrip("\\/").lower())
+    items.append(str(_rp.program_data_dir() / "Microsoft" / "Windows Defender").rstrip("\\/").lower())
+    return tuple(dict.fromkeys(items))
+
+
+WINDOWS_SYSTEM_PROTECTED_PREFIXES = _build_windows_system_protected_prefixes()
 
 
 def is_port_open(host: str = "127.0.0.1", port: int = 11434, timeout: float = 0.08) -> bool:
@@ -249,7 +255,16 @@ def diagnose_llm_error_human_friendly(full_id: str, raw_error: str, is_strict_lo
     cause = "模型端點回傳了未預期的錯誤或連線中斷。"
     fix = "請檢查網路連線、API 金鑰狀態，或切換至「🤖 智慧自動路由 (`auto_router`)」。"
 
-    if "connecterror" in err_low or "connection attempts failed" in err_low or "11434" in err_low or "refused" in err_low:
+    if "模型路由分配失敗" in err and not is_strict_locked:
+        # 智慧路由已經自動換過好幾個模型；不能只看第一個錯誤（或其中任一句）就下結論、推薦正在失敗的模型
+        first = err.splitlines()[0]
+        title = "❌ 智慧路由這次自動換了多個模型，全部暫時不能用"
+        m = re.search(r"（(實際試了.*?)）。", first)
+        cause = (m.group(1) + "。") if m else (first.replace("❌ 模型路由分配失敗", "").strip("（）() ") or "所有候選模型都沒有回應。")
+        fix = ("系統已自動把失敗的模型暫停，下次會先跳過它們、改用其他模型，不需要手動切換。\n"
+               "1. 伺服器太忙或請求太頻繁：通常一兩分鐘就會恢復，直接按 🔄 重試即可。\n"
+               "2. 餘額不足／免費方案沒開放：可到「🔑 API 金鑰管理」加值、綁定付費，或新增其他服務商的金鑰。")
+    elif "connecterror" in err_low or "connection attempts failed" in err_low or "11434" in err_low or "refused" in err_low:
         cause = (
             "本機模型服務（如 Ollama `127.0.0.1:11434`）尚未啟動或無法連線。"
             "系統已嘗試自動為您在背景喚醒 `ollama serve`，但本機端點仍未回應。"
@@ -290,275 +305,47 @@ def diagnose_llm_error_human_friendly(full_id: str, raw_error: str, is_strict_lo
     )
 
 
-def grade_task_complexity(messages: List[Dict[str, Any]], has_image: bool = False) -> Dict[str, Any]:
-    """
-    4 級多維度智慧任務分級器 (L1 ~ L4)：
-    綜合評估文字長度、多步驟結構、桌面/防毒工具意圖、程式碼與架構深度、視覺輸入。
-    """
-    last_user = ""
-    for m in reversed(messages or []):
-        if m.get("role") == "user":
-            c = m.get("content", "")
-            if isinstance(c, str):
-                last_user = c
-            elif isinstance(c, list):
-                for part in c:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        last_user += part.get("text", "")
-            break
-
-    text = last_user.strip()
-    t_low = text.lower()
-    score = 15
-
-    if len(text) > 500:
-        score += 30
-    elif len(text) > 180:
-        score += 18
-    elif len(text) < 30:
-        score -= 5
-
-    multi_step_markers = ["首先", "接著", "最後", "第一", "第二", "第三", "1.", "2.", "同時", "並行", "分別"]
-    step_hits = sum(1 for k in multi_step_markers if k in t_low)
-    score += min(25, step_hits * 8)
-
-    arch_markers = [
-        "架構", "重構", "演算法", "安全漏洞", "加密", "簽章", "熱更新", "多執行緒",
-        "async", "await", "traceback", "exception", "class ", "def ", "```", "pytest",
-        "邏輯閉合", "模組", "完整實作",
-    ]
-    arch_hits = sum(1 for k in arch_markers if k in t_low)
-    score += min(35, arch_hits * 10)
-
-    tool_markers = [
-        "打開", "開啟", "啟動", "點擊", "輸入", "搜尋", "截圖", "掃描", "防毒", "白名單",
-        "整理", "備份", "還原", "建立筆記本", "gemini", "chrome", "視窗",
-    ]
-    tool_hits = sum(1 for k in tool_markers if k in t_low)
-    score += min(25, tool_hits * 9)
-
-    if has_image:
-        score += 20
-
-    score = max(5, min(100, score))
-
-    if has_image:
-        task_type = "vision"
-    elif arch_hits >= 2 or "```" in t_low or "def " in t_low or "traceback" in t_low:
-        task_type = "coding" if any(k in t_low for k in ("寫", "修改", "實作", "fix", "bug", "code", "py")) else "reasoning"
-    elif tool_hits >= 1:
-        task_type = "coding"
-    elif score <= 22:
-        task_type = "fast"
-    else:
-        task_type = "general"
-
-    if score >= 65:
-        tier = "L4_DEEP_ARCHITECT"
-        difficulty = "CLOUD_API_REQUIRED"
-    elif score >= 42 or tool_hits >= 1:
-        tier = "L3_TOOL_ACTION"
-        difficulty = "CLOUD_API_REQUIRED"
-    elif score >= 25:
-        tier = "L2_STANDARD"
-        difficulty = "LOCAL_CAPABLE"
-    else:
-        tier = "L1_TRIVIAL"
-        difficulty = "LOCAL_CAPABLE"
-
-    return {
-        "tier": tier,
-        "score": score,
-        "task_type": task_type,
-        "difficulty": difficulty,
-        "tool_hits": tool_hits,
-        "arch_hits": arch_hits,
-    }
-
-
 def install_strict_model_and_router_upgrades() -> None:
     """
-    安裝嚴格模型鎖定、本機 Ollama 自動啟動、4 級智慧路由與白話錯誤診斷。
+    安裝：指定本機模型時自動啟動 Ollama、白話錯誤診斷。
+    任務類型與難度一律由規劃 AI 理解後給（core/model_router 依難度分工），這裡不再用關鍵字覆蓋路由。
     """
     from core.model_router import ModelRouter
     from core.agent_brain import AgentBrain
-    from core.app_discovery_and_launcher import (
-        _DEAD_MODEL_FULL_IDS,
-        is_local_endpoint_reachable,
-        migrate_deprecated_provider_models,
-    )
 
     if getattr(ModelRouter, "_strict_evolution_hooked", False):
         return
 
-    ModelRouter.grade_task_complexity = staticmethod(grade_task_complexity)
+    # 1. 使用者指定本機模型 → 先確保 Ollama 有啟動（嚴格鎖定本身由 core 路由處理）
+    _prev_resolve = ModelRouter.resolve_candidates
 
-    def _enhanced_infer_task_type(
-        self,
-        messages: List[Dict[str, Any]],
-        has_image: bool = False,
-        explicit_type: Optional[str] = None,
-    ) -> str:
-        if has_image:
-            return "vision"
-        if explicit_type:
-            return explicit_type
-        grading = grade_task_complexity(messages, has_image=has_image)
-        return grading["task_type"]
+    def _resolve_with_ollama_autostart(self, task_type: str = "general", has_image: bool = False,
+                                       preferred: Optional[str] = None, difficulty: str = "LOCAL_CAPABLE",
+                                       **kwargs) -> List[Dict[str, Any]]:
+        cands = _prev_resolve(self, task_type=task_type, has_image=has_image, preferred=preferred,
+                              difficulty=difficulty, **kwargs)
+        if len(cands) == 1 and cands[0].get("strict_locked"):
+            c = cands[0]
+            item, conn = c.get("item") or {}, c.get("connection") or {}
+            burl = conn.get("base_url") or item.get("base_url") or ""
+            if self.is_local_item(item) or "127.0.0.1" in burl or "localhost" in burl:
+                try:
+                    _ok, msg = ensure_local_ollama_running(burl or "http://127.0.0.1:11434/v1")
+                    c["routing_reason"] = f"{c.get('routing_reason', '')}（{msg}）"
+                except Exception:
+                    pass
+        return cands
 
-    ModelRouter.infer_task_type = _enhanced_infer_task_type
+    ModelRouter.resolve_candidates = _resolve_with_ollama_autostart
 
-    def _strict_resolve_candidates(
-        self,
-        task_type: str = "general",
-        has_image: bool = False,
-        preferred: Optional[str] = None,
-        difficulty: str = "LOCAL_CAPABLE",
-    ) -> List[Dict[str, Any]]:
-        migrate_deprecated_provider_models(self.api_manager)
-        catalog = self.api_manager.get_models_catalog()
-        pref_str = (preferred or "").strip()
-        is_auto_mode = (not pref_str) or (pref_str in ("auto", "auto_router", "default"))
-
-        # ★ 情況 A：使用者明確指定了特定模型 -> 嚴格鎖定只用該模型！
-        if not is_auto_mode:
-            target_item = next(
-                (m for m in catalog if m["full_id"] == pref_str or m["model_id"] == pref_str),
-                None,
-            )
-            if target_item is None and ":" in pref_str:
-                prov_id, mod_id = pref_str.split(":", 1)
-                conn = self.api_manager.get_connection(pref_str)
-                target_item = {
-                    "provider_id": prov_id,
-                    "provider_name": prov_id,
-                    "model_id": mod_id,
-                    "full_id": pref_str,
-                    "display_name": f"[{prov_id}] {mod_id}",
-                    "protocol": conn.get("protocol", "openai"),
-                    "base_url": conn.get("base_url", "http://127.0.0.1:11434/v1" if "ollama" in prov_id.lower() else ""),
-                    "has_key": bool(conn.get("api_key")),
-                }
-
-            if target_item is not None:
-                conn = self.api_manager.get_connection(target_item["full_id"])
-                burl = conn.get("base_url") or target_item.get("base_url") or ""
-                auto_start_note = ""
-                if self.is_local_item(target_item) or "127.0.0.1" in burl or "localhost" in burl or "ollama" in pref_str.lower():
-                    ok_ollama, msg_ollama = ensure_local_ollama_running(burl or "http://127.0.0.1:11434/v1")
-                    auto_start_note = f"（{msg_ollama}）"
-                caps = self.classify_model(target_item["model_id"])
-                return [{
-                    "item": target_item,
-                    "connection": conn,
-                    "capabilities": caps,
-                    "routing_reason": f"🔒 嚴格鎖定使用者指定模型：{target_item['display_name']} {auto_start_note}".strip(),
-                    "task_type": task_type,
-                    "difficulty": difficulty,
-                    "strict_locked": True,
-                }]
-
-        # ★ 情況 B：自動路由模式 (`auto_router`) -> 4 級分流與智慧容錯備援
-        keyed_catalog = [item for item in catalog if item.get("has_key")] or list(catalog)
-        candidates: List[Dict[str, Any]] = []
-        seen_full_ids: Set[str] = set()
-
-        def _add(item: Dict[str, Any], reason: str):
-            fid = item["full_id"]
-            if fid in seen_full_ids:
-                return
-            if fid in _DEAD_MODEL_FULL_IDS or item["model_id"] in _DEAD_MODEL_FULL_IDS:
-                return
-            burl = item.get("base_url") or ""
-            if self.is_local_item(item) and not is_local_endpoint_reachable(burl):
-                return
-            seen_full_ids.add(fid)
-            conn = self.api_manager.get_connection(fid)
-            caps = self.classify_model(item["model_id"])
-            candidates.append({
-                "item": item,
-                "connection": conn,
-                "capabilities": caps,
-                "routing_reason": reason,
-                "task_type": task_type,
-                "difficulty": difficulty,
-                "strict_locked": False,
-            })
-
-        def _score_model(m: Dict[str, Any]) -> int:
-            local = self.is_local_item(m)
-            mid = m["model_id"].lower()
-            caps = self.classify_model(mid)
-            s = 0
-            if difficulty == "CLOUD_API_REQUIRED":
-                s += (0 if local else 120)
-            else:
-                s += (90 if (local and is_local_endpoint_reachable(m.get("base_url", ""))) else 80)
-
-            if task_type == "vision" and caps["vision"]:
-                s += 50
-            elif task_type == "reasoning" and caps["reasoning"]:
-                s += 45
-            elif task_type == "coding" and caps["coding"]:
-                s += 45
-            elif task_type == "fast" and caps["fast"]:
-                s += 40
-
-            if "gemini-2.5-flash" in mid:
-                s += 35
-            elif "gemini-3-flash-preview" in mid or "gemini-3.5-flash" in mid:
-                s += 30
-            elif "gpt-4o" in mid or "claude-3-5" in mid or "claude-3-7" in mid:
-                s += 32
-            return s
-
-        ranked = sorted(keyed_catalog, key=_score_model, reverse=True)
-        tier_label = "☁️ 雲端高階模型" if difficulty == "CLOUD_API_REQUIRED" else "⚡ 智慧極速分流"
-        for item in ranked:
-            _add(item, f"🤖 智慧自動路由 ({tier_label} · {task_type}) -> [{item['display_name']}]")
-
-        if not candidates:
-            for item in catalog:
-                fid = item["full_id"]
-                if fid not in seen_full_ids:
-                    seen_full_ids.add(fid)
-                    candidates.append({
-                        "item": item,
-                        "connection": self.api_manager.get_connection(fid),
-                        "capabilities": self.classify_model(item["model_id"]),
-                        "routing_reason": f"🛡️ 備援候選 [{item['display_name']}]",
-                        "task_type": task_type,
-                        "difficulty": difficulty,
-                        "strict_locked": False,
-                    })
-
-        return candidates
-
-    ModelRouter.resolve_candidates = _strict_resolve_candidates
-
-    # AgentBrain 的路由呼叫實際名稱是 call_llm（參數 model_full_id）；
-    # 舊版這裡讀 AgentBrain._call_llm_with_routing，屬性不存在，整個進化安裝在開機時就中斷。
+    # 2. 所有 call_llm 呼叫失敗時，把原始錯誤轉成白話原因＋解法（參數原封不動往下傳）
     _orig_brain_call_llm = AgentBrain.call_llm
 
-    async def _orig_call_llm(self, messages, has_image=False, image_b64=None, task_type=None,
-                             temperature=0.2, difficulty="LOCAL_CAPABLE", on_text=None,
-                             tools=None, preferred_model=None):
-        return await _orig_brain_call_llm(
-            self, messages=messages, model_full_id=preferred_model, image_b64=image_b64,
-            temperature=temperature, task_type=task_type, difficulty=difficulty,
-            tools=tools, on_text=on_text)
-
-    async def _call_llm_with_friendly_errors(self, messages, model_full_id=None, image_b64=None,
-                                             temperature=0.2, task_type=None,
-                                             difficulty="LOCAL_CAPABLE", tools=None, on_text=None):
-        """所有 call_llm 呼叫（包含一般對話）失敗時，都把原始錯誤轉成白話原因＋解法。"""
-        res = await _orig_brain_call_llm(
-            self, messages=messages, model_full_id=model_full_id, image_b64=image_b64,
-            temperature=temperature, task_type=task_type, difficulty=difficulty,
-            tools=tools, on_text=on_text)
+    async def _call_llm_with_friendly_errors(self, messages, *args, **kwargs):
+        res = await _orig_brain_call_llm(self, messages, *args, **kwargs)
         try:
             if isinstance(res, dict) and not res.get("ok") and "raw_error" not in res:
-                pref = model_full_id or self.settings_manager.get_raw().get("selected_model", "auto_router")
+                pref = kwargs.get("model_full_id") or self.settings_manager.get_raw().get("selected_model", "auto_router")
                 raw_err = str(res.get("error") or "未知錯誤")
                 res["raw_error"] = raw_err
                 res["error"] = diagnose_llm_error_human_friendly(
@@ -572,7 +359,8 @@ def install_strict_model_and_router_upgrades() -> None:
 
     AgentBrain.call_llm = _call_llm_with_friendly_errors
 
-    async def _enhanced_call_llm_with_routing(
+    # 3. 平行子代理用的呼叫入口（舊介面相容）：不再用關鍵字分級，難度沿用呼叫端給的值
+    async def _call_llm_with_routing(
         self,
         messages: List[Dict[str, Any]],
         has_image: bool = False,
@@ -583,39 +371,15 @@ def install_strict_model_and_router_upgrades() -> None:
         on_text: Any = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         preferred_model: Optional[str] = None,
+        difficulty_level: Optional[int] = None,
     ) -> Dict[str, Any]:
-        grading = grade_task_complexity(messages, has_image=has_image)
-        eff_difficulty = grading["difficulty"] if difficulty == "LOCAL_CAPABLE" else difficulty
-        eff_task_type = task_type or grading["task_type"]
-
-        raw_cfg = self.settings_manager.get_raw()
-        pref = preferred_model or raw_cfg.get("selected_model", "auto_router")
-        is_strict = bool(pref and pref not in ("auto", "auto_router", "default"))
-
-        res = await _orig_call_llm(
-            self,
-            messages=messages,
-            has_image=has_image,
-            image_b64=image_b64,
-            task_type=eff_task_type,
-            temperature=temperature,
-            difficulty=eff_difficulty,
-            on_text=on_text,
-            tools=tools,
-            preferred_model=preferred_model,
+        return await self.call_llm(
+            messages, model_full_id=preferred_model, image_b64=image_b64, temperature=temperature,
+            task_type=task_type, difficulty=difficulty, tools=tools, on_text=on_text,
+            difficulty_level=difficulty_level,
         )
-        if not res.get("ok") and "raw_error" not in res:
-            raw_err = str(res.get("error") or "未知錯誤")
-            model_used = str(res.get("model_used") or pref or "unknown")
-            res["raw_error"] = raw_err
-            res["error"] = diagnose_llm_error_human_friendly(
-                full_id=model_used,
-                raw_error=raw_err,
-                is_strict_locked=is_strict,
-            )
-        return res
 
-    AgentBrain._call_llm_with_routing = _enhanced_call_llm_with_routing
+    AgentBrain._call_llm_with_routing = _call_llm_with_routing
     ModelRouter._strict_evolution_hooked = True
 
 
@@ -638,7 +402,7 @@ def install_parallel_agent_dispatch_tool() -> None:
     # 修復 generate_wellbeing_report 原本因 episodic_timeline.db 為空而顯示 0 分鐘的問題
     _orig_wellbeing = daily_mod.generate_wellbeing_report
 
-    def _realtime_wellbeing_report(hours: int = 12, db_path: str = "data/episodic_timeline.db") -> Dict[str, Any]:
+    def _realtime_wellbeing_report(hours: int = 12, db_path: str = "") -> Dict[str, Any]:
         rep = _orig_wellbeing(hours=hours, db_path=db_path)
         total_min = float(rep.get("total_active_minutes") or 0.0)
         if total_min >= 1.0:
@@ -827,8 +591,15 @@ def is_process_trusted_or_authenticated(proc_name: str, pid: Optional[int], sett
     if not pname:
         return False, ""
 
-    from core.active_network_guard import ActiveNetworkGuard
-    if pname in ActiveNetworkGuard.SUSPICIOUS_OUTBOUND_PROCESSES:
+    try:
+        from core.active_network_guard import ActiveNetworkGuard
+        suspicious_procs = ActiveNetworkGuard.SUSPICIOUS_OUTBOUND_PROCESSES
+    except Exception:
+        suspicious_procs = {
+            "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+            "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+        }
+    if pname in suspicious_procs:
         return False, "高危系統工具 (LOLBin)"
 
     if pname in KNOWN_LEGITIMATE_PROCESSES:
@@ -1332,7 +1103,7 @@ USER_GUIDE_SECTIONS: List[Tuple[str, str, str]] = [
         <h2 style='color:#38bdf8; margin-top:0;'>🧠 3. 模型選擇、智慧自動路由與本機 Ollama</h2>
         <ul>
           <li><b>🔒 嚴格鎖定指定模型</b>：當您在輸入框下方模型選單手動指定特定模型（例如某個 Gemini 模型或本機 Ollama 模型）時，系統會<b>嚴格鎖定只使用您指定的模型</b>，絕不偷偷切換至其他模型。</li>
-          <li><b>🚀 本機 Ollama 自動喚醒</b>：當您選擇本機模型（如 <code>ollama_local:gpt-oss:20b</code> 或 <code>gemma3:12b</code>）而本機尚未開啟 Ollama 時，系統會自動在背景啟動 <code>ollama serve</code>。</li>
+          <li><b>🚀 本機 Ollama 自動喚醒</b>：當您選擇本機 Ollama 自動掃描到的模型而本機尚未開啟 Ollama 時，系統會自動在背景啟動 <code>ollama serve</code>。</li>
           <li><b>🤖 智慧自動路由 (Auto Router)</b>：若選擇「🤖 智慧自動路由」，系統會依任務複雜度（L1 輕量問答 ～ L4 深度架構研發、視覺圖片、桌控工具）自動匹配最佳模型，並在單一端點滿載時自動切換備援。</li>
           <li><b>💡 白話錯誤診斷</b>：若遇到 API 額度用盡 (HTTP 429)、舊模型停用 (HTTP 404)、金鑰錯誤 (HTTP 401/403) 或本機未安裝模型，系統會同時給出<b>白話原因說明、具體解決步驟</b>與原始錯誤訊息。</li>
         </ul>
@@ -1588,7 +1359,8 @@ def install_main_window_evolution(main_win: Any) -> None:
             failures.append(traceback.format_exc())
     main_win._main_evolution_failures = failures
     try:
-        log_path = Path(__file__).resolve().parent.parent / "data" / "evolution_install_errors.log"
+        from core.user_data_vault import user_vault
+        log_path = user_vault.log_file("evolution_install_errors.log")
         if failures:
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(f"\n--- {datetime.datetime.now()} ---\n" + "\n".join(failures))
@@ -1771,7 +1543,7 @@ def _fix_explorer_icons_and_windows_common_folders(main_win: Any) -> None:
     """
     1. 修復檔案總管 (`tab_explorer`) 頂部 4 顆按鈕圖示消失的問題（加上清晰向量圖示與 0 padding）。
     2. 檔案總管預設跟 Windows 一樣指向「⭐ 常用資料夾（桌面、下載、文件、圖片...）」，
-       不要直接指在 Syntra 的 `my_agent` 資料夾下！
+       不要直接指在 Syntra 的安裝目錄下！
     3. 若使用者之前有點擊或選擇過某個資料夾（`last_explorer_dir`），啟動時就自動停在該資料夾！
     """
     base_dir_norm = os.path.normcase(os.path.abspath(str(Path(__file__).resolve().parent.parent)))
@@ -1799,7 +1571,9 @@ def _fix_explorer_icons_and_windows_common_folders(main_win: Any) -> None:
 
         # 2. 當前停留的工作資料夾
         if not root_dir or not root_dir.exists():
-            root_dir = Path.home() / "Desktop" if (Path.home() / "Desktop").exists() else Path.home()
+            from core import runtime_paths as _rp
+            _desk = _rp.desktop_dir()
+            root_dir = _desk if _desk.exists() else Path.home()
 
         cur_root = QTreeWidgetItem(tree)
         cur_root.setText(0, f"📂 目前資料夾：{root_dir.name}")
@@ -1920,7 +1694,8 @@ def _fix_explorer_icons_and_windows_common_folders(main_win: Any) -> None:
     if saved_last and os.path.isdir(saved_last) and os.path.normcase(os.path.abspath(saved_last)) != base_dir_norm:
         initial_dir = Path(saved_last)
     else:
-        desktop_dir = Path.home() / "Desktop"
+        from core import runtime_paths as _rp
+        desktop_dir = _rp.desktop_dir()
         initial_dir = desktop_dir if desktop_dir.exists() else Path.home()
 
     main_win.current_workspace_dir = initial_dir
@@ -2200,29 +1975,125 @@ def _setup_split_view_blue_border_and_input_indicator(main_win: Any) -> None:
 
 
 def _open_parallel_dispatch_dialog(main_win: Any) -> None:
-    text, ok = QInputDialog.getMultiLineText(
-        main_win,
-        "⚡ 多代理同時實作 (Parallel Multi-Agent Dispatch)",
-        "請每行輸入一項要平行實作的子任務（系統將自動建立對應數量的代理並切換為『並排監控』同時執行）：",
-        "任務 1：檢查專案架構並整理改進重點\n任務 2：撰寫核心模組單元測試與驗證腳本",
+    from core.agent_team import team as _team
+    from core.team_dispatch import CollaborativeDispatchRun, plan_collaborative_dispatch
+
+    dlg = QDialog(main_win)
+    dlg.setWindowTitle("⚡ 多代理同檔／同視窗協作派工 (Multi-Agent Collaboration)")
+    dlg.resize(580, 390)
+    dlg.setStyleSheet("""
+        QDialog { background: #111622; color: #e2e8f0; }
+        QLabel { color: #cbd5e1; }
+        QTextEdit, QComboBox {
+            background: #0b0f19; color: #f8fafc;
+            border: 1px solid rgba(56, 189, 248, 0.35);
+            border-radius: 8px; padding: 8px; font-size: 13px;
+        }
+        QPushButton {
+            background: #1e293b; color: #e2e8f0;
+            border: 1px solid rgba(148, 163, 184, 0.25);
+            border-radius: 7px; padding: 7px 16px; font-weight: 600;
+        }
+        QPushButton#btnRunCollab {
+            background: #0284c7; color: #ffffff; border: none;
+        }
+        QPushButton#btnRunCollab:hover { background: #0369a1; }
+    """)
+    lay = QVBoxLayout(dlg)
+    lay.setSpacing(10)
+
+    intro = QLabel(
+        "請每行輸入一個任務步驟，每一步交給一個代理，所有代理同時開始：\n"
+        "• 大家共用同一個協作看板，看得到彼此在做什麼；做同一份文件／同一個視窗時會沿用隊友開好的，不另開副本。\n"
+        "• 某一步需要隊友的成果時（例：第 2 步要在第 1 步打開的 Word 裡寫），那個代理會先把能做的準備好，再等隊友那一步完成後接著做。\n"
+        "• 操作滑鼠鍵盤時一次只讓一個代理動作，避免互相搶；想內容、查資料、讀檔都同時進行。"
     )
-    if not ok or not text.strip():
+    intro.setWordWrap(True)
+    lay.addWidget(intro)
+
+    mode_row = QHBoxLayout()
+    mode_row.addWidget(QLabel("協作模式："))
+    combo_mode = QComboBox(dlg)
+    combo_mode.addItem("⚡ 同時協作（全部同時開始，需要時互相等成果 — 推薦）", "auto")
+    combo_mode.addItem("🔀 同時各做各的（任務互不相干）", "independent")
+    combo_mode.addItem("🪜 嚴格順序接力（一步做完才派下一步）", "pipeline")
+    mode_row.addWidget(combo_mode, 1)
+    lay.addLayout(mode_row)
+
+    txt_edit = QTextEdit(dlg)
+    txt_edit.setPlainText("任務 1：開啟目標軟體或準備檔案\n任務 2：在同一份文件中撰寫內容並整理格式")
+    lay.addWidget(txt_edit, 1)
+
+    btn_row = QHBoxLayout()
+    btn_row.addStretch(1)
+    btn_cancel = QPushButton("取消", dlg)
+    btn_cancel.clicked.connect(dlg.reject)
+    btn_run = QPushButton("🚀 開始多代理協作", dlg)
+    btn_run.setObjectName("btnRunCollab")
+    btn_run.clicked.connect(dlg.accept)
+    btn_row.addWidget(btn_cancel)
+    btn_row.addWidget(btn_run)
+    lay.addLayout(btn_row)
+
+    if dlg.exec_() != QDialog.Accepted:
         return
 
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in txt_edit.toPlainText().splitlines() if ln.strip()][:6]
     if not lines:
         return
+    selected_mode = str(combo_mode.currentData() or "auto")
+    plan = plan_collaborative_dispatch(lines, mode=selected_mode)
 
     slot_ids = list(main_win.agent_slots.keys())
     while len(slot_ids) < len(lines) and len(slot_ids) < 6:
         new_slot = main_win.create_agent_slot(f"🤖 代理 #{len(slot_ids) + 1}", focus=False)
         slot_ids.append(new_slot.agent_id)
+    chosen_ids = slot_ids[:len(lines)]
+    chosen_names = [main_win._agent_display_name(aid) for aid in chosen_ids]
+
+    # 協作模式下自動將所有參與代理串聯（共用終端／可互傳訊息／共用看板），不再各做各的
+    if plan["effective_mode"] != "independent" and len(chosen_ids) > 1:
+        lead_aid = chosen_ids[0]
+        for peer_aid in chosen_ids[1:]:
+            try:
+                _team.terminals.link(lead_aid, peer_aid)
+            except Exception:
+                pass
 
     main_win.set_agent_view("split")
 
-    for idx, prompt_line in enumerate(lines[:6]):
-        target_aid = slot_ids[idx]
-        QTimer.singleShot(idx * 120, lambda aid=target_aid, p=prompt_line: main_win._team_send_now(aid, p))
+    def _send_via_qt(aid: str, prompt: str) -> bool:
+        QTimer.singleShot(120, lambda a=aid, p=prompt: main_win._team_send_now(a, p))
+        return True
+
+    def _on_done(msg: str) -> None:
+        try:
+            main_win.statusBar().showMessage(msg, 8000)
+        except Exception:
+            pass
+
+    run = CollaborativeDispatchRun(
+        run_id=f"collab_{int(time.time())}",
+        tasks=plan["tasks"],
+        agent_ids=chosen_ids,
+        agent_names=chosen_names,
+        stages=plan["stages"],
+        effective_mode=plan["effective_mode"],
+        send_fn=_send_via_qt,
+        board_post_fn=_team.board_post,
+        board_text_fn=lambda: _team.board_context_text(limit=12),
+        on_complete_fn=_on_done,
+    )
+    if not hasattr(main_win, "_active_collab_runs") or main_win._active_collab_runs is None:
+        main_win._active_collab_runs = []
+    main_win._active_collab_runs.append(run)
+    run.start()
+    try:
+        main_win.statusBar().showMessage(
+            f"🔗 多代理協作已啟動（{plan['reason']}）", 8000
+        )
+    except Exception:
+        pass
 
 
 def _fix_chat_input_card_icons_and_slash_commands(main_win: Any) -> None:
@@ -2448,11 +2319,18 @@ def _fix_chat_input_card_icons_and_slash_commands(main_win: Any) -> None:
 
 def _upgrade_security_center_ui(main_win: Any) -> None:
     """
-    全面升級防毒與資安中心三大區塊：
+    全面升級防毒與資安中心三大區塊（僅在資安 DLC 實際啟用時掛載，未啟用時完全跳過且不執行背景文件快照）：
     1. 🌐 網路防護與白名單：互動式連線清單 + 「➕ 一鍵加入白名單」。
     2. 🪤 勒索病毒防護：拆分為「🔍 1. 掃描可疑程序」與「🛑 2. 終止可疑程序」。
     3. 🔒 檔案防竄改：精簡主畫面按鈕 + 「📄 重要文件防篡改快照 (Word/Excel/PDF)」+ 收納「⚙️ 進階防篡改設定 ▾」。
     """
+    try:
+        from core.addon_module_manager import addon_module_manager
+        if not addon_module_manager.is_guardian_enabled(getattr(main_win, "settings_manager", None)):
+            return
+    except Exception:
+        return
+
     if hasattr(main_win, "txt_net_output"):
         net_parent = main_win.txt_net_output.parentWidget()
         net_lay = net_parent.layout() if net_parent else None
@@ -2529,7 +2407,10 @@ def _upgrade_security_center_ui(main_win: Any) -> None:
             def _enhanced_scan_active_connections_ui():
                 list_conns.clear()
                 conns = main_win.security_guard.network_guard.inspect_active_system_connections()
-                if not conns:
+                if isinstance(conns, dict) and conns.get("requires_dlc"):
+                    main_win.txt_net_output.setPlainText(str(conns.get("message") or "請先啟用資安 DLC。"))
+                    return
+                if not isinstance(conns, list) or not conns:
                     main_win.txt_net_output.setPlainText(
                         "✅ 目前所有本機活躍連線皆符合白名單或已通過合法軟體認證（Spotify、Claude、ChatGPT、Google 等已自動認證放行），未發現可疑外連。"
                     )
@@ -2608,6 +2489,14 @@ def _upgrade_security_center_ui(main_win: Any) -> None:
 
                     def _do_scan_only():
                         detected = main_win.security_guard.hyper_sentinel.scan_only_processes_for_lolbins()
+                        if isinstance(detected, dict) and detected.get("requires_dlc"):
+                            main_win._pending_suspicious_procs = []
+                            btn_terminate.setText("🛑 2. 終止可疑程序 (0)")
+                            btn_terminate.setEnabled(False)
+                            main_win.txt_hyper_output.setPlainText(str(detected.get("message") or "請先啟用資安 DLC。"))
+                            return
+                        if not isinstance(detected, list):
+                            detected = []
                         main_win._pending_suspicious_procs = detected
                         if not detected:
                             btn_terminate.setText("🛑 2. 終止可疑程序 (0)")
@@ -2801,8 +2690,8 @@ def _install_local_guide_chat_qa_tool(main_win: Any) -> None:
             "4. 桌面/下載自動整理與一鍵還原：在右側『🌐 Google & 習慣』分頁點擊『🧹 整理桌面』或『📥 整理下載』；若不喜歡整理結果，點擊旁邊的『↩️ 還原整理』即可根據 `organize_manifest.json` 100% 原位復原所有檔案。\n"
             "5. 用機報告：在右側『🌐 Google & 習慣』點擊『📊 用機報告』，系統會即時掃描本機開發工具（VS Code / PyCharm / Cursor / Python / Node）、瀏覽器與資料庫紀錄，真實呈現開發與各分類分鐘數。\n"
             "6. 字體大小設定：位於上方選單『⚙️ 設定 → 一般設定 → 🔤 全介面文字大小調節』（提供下拉字級、A+/A- 及防卡頓滑桿）。\n"
-            "7. 模組化 CDR / 防毒資安中心與技能/MCP 表格：右側『🛡️ 防毒與資安』支援模組化動態載入（可在設定或選單切換啟用/卸載）；『🛠️ 技能與 MCP』表格支援自動換行、懸停完整提示與點擊下方詳情預覽框，不必拉全螢幕也能看清楚。\n"
-            "8. 跨專案開發：Syntra 支援直接跨目錄讀寫電腦上任何專案（例如同時維護 `my_agent` 與 `idea_studiio` / Keli 專案），也可在左側檔案總管或畫布『🖥 讀取電腦』掛載任意專案路徑。\n"
+            "7. 本機安全沙箱、模組化 DLC 與技能/MCP 表格：內建本機沙箱供 Agent 安全開啟檔案與執行指令；進階防毒與資安採用獨立選配 DLC 動態載入；『🛠️ 技能與 MCP』表格支援自動換行、懸停完整提示與點擊下方詳情預覽框，不必拉全螢幕也能看清楚。\n"
+            "8. 跨專案開發：Syntra 支援直接跨目錄讀寫電腦上任何專案（例如同時維護多個不同目錄下的專案），也可在左側檔案總管或畫布『🖥 讀取電腦』掛載任意專案路徑。\n"
         )
         if "【Syntra 星樞本地軟體操作內建知識庫" not in AgentBrain.SYSTEM_PROMPT:
             AgentBrain.SYSTEM_PROMPT = AgentBrain.SYSTEM_PROMPT + guide_summary

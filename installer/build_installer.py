@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import getpass
 import importlib.metadata as md
 import os
 import re
@@ -33,28 +34,87 @@ PAYLOAD = DIST / "Syntra.payload.zip"
 OUT_EXE = DIST / "Syntra_Setup.exe"
 ICON = ROOT / "assets" / "syntra_icon.ico"
 
-# ----------------------------------------------------------------------------- 程式檔白名單
-APP_DIRS = ["core", "ui", "dlc", "modules", "cli", "guardian", "skills", "assets", "scripts"]
-APP_FILES = ["desktop_app.py", "syntra_headless.py", "tray_launcher.py", "server.py", "requirements.txt", "README.md"]
-DATA_FILES = ["data/credentials.json", "data/mcp_servers.json"]   # 預設設定；個人資料一律不收
-EXCLUDE_DIRS = {"__pycache__", ".pytest_cache", "logs", "user_profile", "data", "official_security_shield"}
-EXCLUDE_GLOBS = ["*.pyc", "*.pyo", "*.log", "*.jsonl", "*.tmp", "*.bak", "*.dpapi", "*.db", "*.sqlite*",
-                 ".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12"]
-EXCLUDE_FILES = {"scripts/apply_custom_icon.py", "core/self_defense_immortal.py"}   # 含開發者個人路徑或付費 DLC 模組
+# ----------------------------------------------------------------------------- 程式檔白名單（僅含主程式，嚴禁夾帶閉源 DLC 或個人資料）
+APP_DIRS = ["core", "ui", "cli", "assets", "scripts", "installer"]
+APP_FILES = [
+    "desktop_app.py", "syntra_headless.py", "tray_launcher.py", "server.py",
+    "requirements.txt", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "VERSION",
+    "一鍵安裝_Syntra.bat", "開啟_Syntra_星樞.bat", "開啟_Syntra_星樞.vbs", "開啟_Syntra_無介面伺服器.bat",
+]
+DATA_FILES: List[str] = []   # 嚴禁打包本機 data/ 憑證、模型或設定；首次啟動時自動建立預設設定
+EXCLUDE_DIRS = {
+    "__pycache__", ".pytest_cache", "logs", "user_profile", "data",
+    "official_security_shield", "dlc", "guardian", "modules", "drivers", "skills", "tests", "training",
+    ".agents", ".agent", "_agents", "_agent", ".claude", ".claude-plugin", "claude_mods", "claude-mods",
+    "mcp_services", "mcp-servers", "website", "supabase", "deploy", "screenshots", "recordings",
+}
+EXCLUDE_GLOBS = ["*.pyc", "*.pyo", "*.log", "*.jsonl", "*.tmp", "*.bak", "*.dpapi", "*.vault", "*.db", "*.sqlite*",
+                 "*.pt", "*.pth", "*.onnx", "*.safetensors", "*.gguf", "*.bin", "*.pkl", "*.joblib", "*.ckpt", "*.npz",
+                 ".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "*.exe", "*.enc", "*.pyd", "*.skill",
+                 "SKILL.md", "CLAUDE.md", "CLAUDE.local.md", "claude_desktop_config.json", "*claude*mod*",
+                 ".mcp.json", "mcp.json", "mcp_config.json", "mcp_servers.json", "tmp_*", "temp_*", "scratch_*"]
+EXCLUDE_FILES = {
+    "scripts/apply_custom_icon.py", "scripts/build_protected_dlc.py",
+    "scripts/skill_bench.py", "scripts/bench_fixture_app.py",
+    "scripts/edit_bench.py", "scripts/gaia_bench.py",
+    "scripts/train_tool_router.py", "scripts/eval_tool_calling.py",
+    "scripts/totp_bind.py", "scripts/watchdog_immortal.py",
+    "assets/gemini_icon.ico", "assets/gemini_icon.png", "assets/custom_agent_icon_original.jpg",
+    "core/cdr_engine.py", "core/self_defense_immortal.py", "core/antivirus_scanner.py",
+    "core/active_network_guard.py", "core/hyper_antivirus_sentinel.py",
+    "core/file_integrity_guard.py", "core/kernel_driver_bridge.py",
+    "core/mass_malware_storm_shield.py", "core/anti_takeover_guard.py",
+    "core/memory_injection_sentinel.py", "core/predictive_immune_engine.py",
+    "core/threat_hunter_tracer.py", "core/doomsday_data_citadel.py",
+    "core/self_healing_regenerator.py", "core/counter_strike_offensive.py",
+    "core/os_resuscitation_cpr.py", "core/byovd_and_kernel_sentinel.py",
+    "core/totp_authenticator_guard.py", "core/totp_bind_dialog.py",
+    "core/adaptive_symbiotic_guardian.py",
+}
 
-# 打包內容不可出現的個人資訊（只回報檔名，不印內容）
-PERSONAL_MARKERS = [re.compile(r"C:[\\/]+Users[\\/]+Tim\b", re.I), re.compile(r"xavierlu469", re.I)]
-# 安全模組把專案路徑寫死當預設值；只在打包的複本裡改成「程式所在資料夾」，不動原始碼
-HARDCODED_ROOT = re.compile(r'r"C:\\Users\\Tim\\Desktop\\my_agent"')
-PERSONAL_HOME = re.compile(r"C:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+Tim\b", re.I)
+
+def _build_dynamic_personal_patterns() -> Tuple[List["re.Pattern[str]"], "re.Pattern[str]", "re.Pattern[str]"]:
+    """依目前建置機器的使用者環境動態產生個人路徑／帳號偵測規則，不在原始碼中寫死任何開發者資訊。"""
+    home_dir = Path.home()
+    username = (os.environ.get("USERNAME") or getpass.getuser() or home_dir.name or "").strip()
+    root_str = str(ROOT.resolve())
+    root_escaped = re.escape(root_str).replace(r"\\", r"(?:\\\\|\\|/)")
+    hardcoded_root = re.compile(rf'r?"{root_escaped}"', re.I)
+
+    if username:
+        user_esc = re.escape(username)
+        personal_home = re.compile(rf"[A-Za-z]:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+{user_esc}\b", re.I)
+    else:
+        personal_home = re.compile(r"[A-Za-z]:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+(?!User\b|DemoUser\b|Tester\b|Public\b|Default\b|WDAGUtilityAccount\b)[A-Za-z0-9._-]+", re.I)
+
+    markers: List["re.Pattern[str]"] = [
+        re.compile(
+            r"[A-Za-z]:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+(?!User\b|DemoUser\b|Tester\b|Public\b|Default\b|WDAGUtilityAccount\b|<User>\b)[A-Za-z0-9._-]+",
+            re.I,
+        )
+    ]
+    if username and username.lower() not in {"user", "demouser", "tester", "runner", "administrator"}:
+        markers.append(personal_home)
+    extra_env = os.environ.get("SYNTRA_PERSONAL_MARKERS", "").strip()
+    if extra_env:
+        for kw in extra_env.split(","):
+            kw = kw.strip()
+            if kw:
+                markers.append(re.compile(re.escape(kw), re.I))
+    return markers, hardcoded_root, personal_home
+
+
+# 動態偵測本機建置者路徑與環境變數自訂敏感詞（只回報檔名，不印內容）
+PERSONAL_MARKERS, HARDCODED_ROOT, PERSONAL_HOME = _build_dynamic_personal_patterns()
 PORTABLE_ROOT = ('__import__("os").path.dirname(__import__("os").path.dirname('
                  '__import__("os").path.abspath(__file__)))')
 
-# ----------------------------------------------------------------------------- 執行環境
-ROOT_DISTS = ['PyQt5', 'PyYAML', 'WMI', 'beautifulsoup4', 'cryptography', 'fastapi', 'google-ai-generativelanguage',
-              'google-api-core', 'google-api-python-client', 'google-auth', 'google-auth-oauthlib', 'google-genai',
-              'google-generativeai', 'googleapis-common-protos', 'httpx', 'numpy', 'pillow', 'protobuf', 'psutil',
-              'pydantic', 'pynput', 'pywin32', 'qrcode', 'requests', 'uiautomation', 'uvicorn', 'websockets']
+# ----------------------------------------------------------------------------- 執行環境（僅含桌面 UI、工具鏈與本機沙箱必要相依，不含任何 AI 模型或廠商 AI SDK）
+ROOT_DISTS = ['PyQt5', 'PyYAML', 'WMI', 'beautifulsoup4', 'cryptography', 'fastapi',
+              'google-api-core', 'google-api-python-client', 'google-auth', 'google-auth-oauthlib',
+              'googleapis-common-protos', 'httpx', 'numpy', 'pillow', 'protobuf', 'psutil',
+              'pydantic', 'pynput', 'pywin32', 'qrcode', 'requests', 'uiautomation', 'uvicorn', 'websockets',
+              'windows-capture']
 # opencv-python（118MB）只有螢幕錄影才用到，而且是延遲載入；不放進安裝檔
 SKIP_DISTS = {"opencv-python", "pip", "setuptools", "wheel"}
 STDLIB_SKIP = {"site-packages", "test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "__pycache__"}
@@ -219,9 +279,18 @@ def audit(stage: Path) -> List[str]:
 
 
 # ----------------------------------------------------------------------------- 編譯
+def _system_root() -> Path:
+    sr = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip()
+    if sr:
+        return Path(sr)
+    sd = (os.environ.get("SystemDrive") or Path(sys.executable).resolve().anchor.rstrip("\\/") or "C:").rstrip("\\/")
+    return Path(f"{sd}\\Windows")
+
+
 def _csc() -> Path:
+    win = _system_root()
     for fw in ("Framework64", "Framework"):
-        p = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET" / fw / "v4.0.30319" / "csc.exe"
+        p = win / "Microsoft.NET" / fw / "v4.0.30319" / "csc.exe"
         if p.exists():
             return p
     raise FileNotFoundError("找不到 .NET Framework 4 的 csc.exe")
@@ -286,7 +355,7 @@ outside = [p for p in sys.path if p and not os.path.abspath(p).lower().startswit
 import importlib
 mods = ["PyQt5.QtWidgets", "PyQt5.QtSvg", "PyQt5.QtNetwork", "win32api", "win32crypt", "pythoncom", "psutil",
         "httpx", "numpy", "PIL.Image", "google.oauth2.credentials", "google_auth_oauthlib.flow",
-        "googleapiclient.discovery", "google.genai", "uiautomation", "pynput", "cryptography", "yaml", "bs4"]
+        "googleapiclient.discovery", "uiautomation", "pynput", "cryptography", "yaml", "bs4"]
 failed = {}
 for m in mods:
     try:
@@ -318,7 +387,7 @@ def test(setup: Path) -> bool:
         return False
     print(f"已安裝到測試資料夾：{target}")
     # 模擬「沒有安裝 Python」：PATH 只留 Windows 系統資料夾，清掉所有 PYTHON* 變數
-    win = os.environ.get("WINDIR", r"C:\Windows")
+    win = str(_system_root())
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
     env["PATH"] = f"{win}\\System32;{win};{win}\\System32\\Wbem"
     env["PYTHONNOUSERSITE"] = "1"

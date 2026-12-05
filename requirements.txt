@@ -4,10 +4,14 @@ websockets>=12.0
 httpx>=0.27.0
 beautifulsoup4>=4.12.0
 pillow>=10.0.0
+pypdf>=4.0.0  # 整理檔案時讀 PDF 內容（core/smart_file_organizer.py）
 numpy>=1.26.0
 psutil>=5.9.0
+pydantic>=2.6.0
+PyYAML>=6.0
+cryptography>=42.0.0
 pywin32>=306; sys_platform == 'win32'
 pynput>=1.7.6; sys_platform == 'win32'
 PyQt5>=5.15.0; sys_platform == 'win32'
-pydantic>=2.6.0
-windows-capture>=2.0.0
+uiautomation>=2.0.18; sys_platform == 'win32'
+windows-capture>=2.0.0; sys_platform == 'win32'

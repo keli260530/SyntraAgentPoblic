@@ -178,7 +178,8 @@ ALIASES = {
 
 
 _NOISE_RE = re.compile(r"(?:\.exe\b|桌面版|desktop|應用程式|軟體|用戶端|客戶端|client\b|app\b)", re.IGNORECASE)
-_ALIAS_FILE = Path(__file__).resolve().parent.parent / "data" / "app_learning" / "app_aliases.json"
+from core import runtime_paths as _rp_user  # 使用者資料一律放「文件\Syntra」，不放程式資料夾
+_ALIAS_FILE = _rp_user.writable_data_dir("app_learning") / "app_aliases.json"
 
 
 def _load_learned_aliases() -> Dict[str, str]:
@@ -327,5 +328,5 @@ def launch(target: str, registry: List[Dict[str, Any]]) -> Dict[str, Any]:
         if not target.lower().startswith("http"):
             hint = ("；請先呼叫 list_installed_software 檢查本機已安裝清單（含 Microsoft Store）；"
                     "若為縮寫或別稱，先上網搜尋確認該軟體的正式名稱／常見簡稱後再比對本機清單，"
-                    "確認本機真的沒有才改開網頁版")
+                    "確認本機真的沒有時，先向使用者提出替代方案（例如官方網頁版）並取得同意，不可直接改開")
         return {"ok": False, "error": f"無法開啟「{target}」：{e}{hint}"}

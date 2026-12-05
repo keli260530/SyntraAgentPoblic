@@ -458,7 +458,7 @@ class AgentTeamMixin(AgentTeamExtrasMixin, WordFontScaleMixin):
         return len(slot.messages) > before
 
     def _team_after_reply(self, agent_id: str):
-        """某個代理這一輪結束：送出排隊中的訊息，或標記為空閒。"""
+        """某個代理這一輪結束：送出排隊中的訊息、推進多代理協作接力階段，或標記為空閒。"""
         self._team_chat_after_reply(agent_id)  # 代理互相對話：把回覆轉給對方
         self._team_schedule_save()
         queue = self._team_pending.get(agent_id) or []
@@ -467,6 +467,19 @@ class AgentTeamMixin(AgentTeamExtrasMixin, WordFontScaleMixin):
             QTimer.singleShot(150, lambda: self._team_send_now(agent_id, text) or self._team_busy.discard(agent_id))
         else:
             self._team_busy.discard(agent_id)
+        # 推進「多代理同檔／同視窗協作派工」的下一階段交接
+        runs = getattr(self, "_active_collab_runs", None)
+        if runs:
+            _, last_reply = self._team_host_status(agent_id)
+            alive = []
+            for run in list(runs):
+                try:
+                    run.on_agent_finished(agent_id, last_reply)
+                except Exception:
+                    pass
+                if not getattr(run, "finished", True):
+                    alive.append(run)
+            self._active_collab_runs = alive
         self._team_bridge.team_event.emit("usage")
 
     # ------------------------------------------------ 分頁列

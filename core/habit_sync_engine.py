@@ -20,23 +20,59 @@ from typing import Dict, Any, List, Optional
 class HabitSyncEngine:
     def __init__(
         self,
-        profile_path: str = "data/user_habit_profile.json",
-        snapshot_dir: str = "data/cache_snapshots"
+        profile_path: Optional[str] = None,
+        snapshot_dir: Optional[str] = None
     ):
-        self.profile_path = profile_path
-        self.snapshot_dir = snapshot_dir
+        from core.user_data_vault import user_vault
+        if profile_path is None or profile_path == "data/user_habit_profile.json":
+            self.profile_path = str(user_vault.habit_profile_file)
+        else:
+            self.profile_path = str(profile_path)
+        self.snapshot_dir = str(snapshot_dir) if snapshot_dir else str(user_vault.data_subdir("cache_snapshots"))
         os.makedirs(self.snapshot_dir, exist_ok=True)
-        os.makedirs(os.path.dirname(self.profile_path), exist_ok=True)
+        prof_parent = os.path.dirname(self.profile_path)
+        if prof_parent:
+            os.makedirs(prof_parent, exist_ok=True)
 
     def _get_browser_history_path(self, browser: str = "chrome") -> Optional[str]:
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if browser.lower() == "chrome":
-            path = os.path.join(local_app, "Google", "Chrome", "User Data", "Default", "History")
-        elif browser.lower() == "edge":
-            path = os.path.join(local_app, "Microsoft", "Edge", "User Data", "Default", "History")
-        else:
-            path = ""
-        return path if os.path.exists(path) else None
+        """動態定位瀏覽器最近使用之 Profile 歷史紀錄（讀取 Local State last_used，不寫死 Default）。"""
+        from pathlib import Path
+        from core import runtime_paths as _rp
+
+        local_app = _rp.local_appdata_dir()
+        roots = {
+            "chrome": local_app / "Google" / "Chrome" / "User Data",
+            "edge": local_app / "Microsoft" / "Edge" / "User Data",
+            "brave": local_app / "BraveSoftware" / "Brave-Browser" / "User Data",
+        }
+        user_data = roots.get((browser or "chrome").lower())
+        if not user_data or not user_data.is_dir():
+            return None
+
+        # 1. 優先讀取 Chromium Local State 的 last_used profile
+        local_state = user_data / "Local State"
+        if local_state.is_file():
+            try:
+                ls = json.loads(local_state.read_text(encoding="utf-8", errors="ignore"))
+                last_used = (ls.get("profile") or {}).get("last_used")
+                if last_used:
+                    cand = user_data / str(last_used) / "History"
+                    if cand.is_file():
+                        return str(cand)
+            except Exception:
+                pass
+
+        # 2. 掃描 Default 與所有 Profile *，挑最新修改的 History
+        candidates: List[Path] = []
+        for sub in user_data.iterdir():
+            if sub.is_dir() and (sub.name == "Default" or sub.name.startswith("Profile ")):
+                hist = sub / "History"
+                if hist.is_file():
+                    candidates.append(hist)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return str(candidates[0])
 
     def sync_from_local_browser(self, browser: str = "chrome", limit_days: int = 14) -> Dict[str, Any]:
         """

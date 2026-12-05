@@ -15,7 +15,8 @@ class HistoryManager:
 
     def __init__(self, storage_dir: Optional[Path] = None):
         if storage_dir is None:
-            self.storage_dir = Path(__file__).resolve().parent.parent / "data" / "chat_history"
+            from core.user_data_vault import user_vault
+            self.storage_dir = user_vault.chat_history_dir
         else:
             self.storage_dir = Path(storage_dir)
         self.storage_dir.mkdir(parents=True, exist_ok=True)

@@ -99,6 +99,212 @@ class AddonModuleManager:
         state = self._load_state()
         return bool(state.get("enabled", {}).get(module_id, {}).get("enabled", False))
 
+    def is_guardian_enabled(self, settings_manager: Optional[Any] = None) -> bool:
+        """統一檢查資安防護 DLC 是否真正解鎖且啟用：
+        1. guardian / guardian-antimalware 明確勾選啟用；或
+        2. official_security_shield 資料夾存在、具備合法 Ed25519 授權憑證，且未被手動停用。"""
+        if self.is_enabled("guardian") or self.is_enabled("guardian-antimalware"):
+            return True
+        shield_dir = self.base_dir / "dlc" / "official_security_shield"
+        if shield_dir.exists():
+            try:
+                from core.licensing import has_valid_dlc_license
+                licensed, _ = has_valid_dlc_license(settings_manager, "syntra.dlc.security_shield")
+                if licensed:
+                    state = self._load_state()
+                    shield_entry = state.get("enabled", {}).get("official_security_shield")
+                    if isinstance(shield_entry, dict) and "enabled" in shield_entry:
+                        return bool(shield_entry["enabled"])
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def set_official_shield_enabled(self, enabled: bool, settings_manager: Optional[Any] = None) -> Dict[str, Any]:
+        """在官方資安盾已解鎖授權的前提下，切換啟用／停用狀態。"""
+        if enabled:
+            try:
+                from core.licensing import has_valid_dlc_license
+                lic_ok, reason = has_valid_dlc_license(settings_manager, "syntra.dlc.security_shield")
+                if not lic_ok:
+                    return {"ok": False, "locked": True, "error": f"官方資安盾尚未通過授權驗證：{reason}"}
+            except Exception as e:
+                return {"ok": False, "error": f"授權檢查失敗：{e}"}
+        state = self._load_state()
+        en_map = state.setdefault("enabled", {})
+        prev = en_map.get("official_security_shield") if isinstance(en_map.get("official_security_shield"), dict) else {}
+        en_map["official_security_shield"] = {
+            **prev,
+            "enabled": bool(enabled),
+            "name": "官方資安盾 (Security Shield DLC)",
+        }
+        self._save_state(state)
+        self.refresh_agent_tool_registry()
+        return {"ok": True, "id": "official_security_shield", "enabled": bool(enabled)}
+
+    @staticmethod
+    def _extract_tool_specs_ast(plugin_path: Path) -> List[Dict[str, str]]:
+        """以純 AST 靜態解析 plugin.py 的 TOOL_SPECS（不執行外部程式碼，未啟用模組也能列出全部子功能）。"""
+        import ast as _ast
+        out: List[Dict[str, str]] = []
+        if not plugin_path.exists():
+            return out
+        try:
+            tree = _ast.parse(plugin_path.read_text(encoding="utf-8", errors="ignore"))
+            for node in tree.body:
+                targets = []
+                val_node = None
+                if isinstance(node, _ast.Assign):
+                    targets = [t.id for t in node.targets if isinstance(t, _ast.Name)]
+                    val_node = node.value
+                elif isinstance(node, _ast.AnnAssign) and isinstance(node.target, _ast.Name):
+                    targets = [node.target.id]
+                    val_node = node.value
+                if "TOOL_SPECS" in targets and isinstance(val_node, (_ast.List, _ast.Tuple)):
+                    for elt in val_node.elts:
+                        if not isinstance(elt, _ast.Dict):
+                            continue
+                        kv = {}
+                        for k_node, v_node in zip(elt.keys, elt.values):
+                            if isinstance(k_node, _ast.Constant) and isinstance(k_node.value, str):
+                                if isinstance(v_node, _ast.Constant) and isinstance(v_node.value, str):
+                                    kv[k_node.value] = v_node.value
+                        if kv.get("name"):
+                            out.append({"id": kv["name"], "name": kv["name"], "description": kv.get("description", "")})
+        except Exception:
+            pass
+        return out
+
+    def is_subfeature_enabled(
+        self,
+        module_id: str,
+        feature_key: str,
+        default: bool = True,
+        settings_manager: Optional[Any] = None,
+    ) -> bool:
+        """查詢指定 DLC 模組底下單一子功能的啟用狀態（若母模組未啟用或未解鎖一律回傳 False）。"""
+        state = self._load_state()
+        en_map = state.get("enabled", {})
+        if module_id in ("guardian", "guardian-antimalware", "official_security_shield"):
+            if not self.is_guardian_enabled(settings_manager=settings_manager):
+                return False
+            for k in (module_id, "guardian-antimalware", "guardian", "official_security_shield"):
+                subs = en_map.get(k, {}).get("subfeatures")
+                if isinstance(subs, dict) and feature_key in subs:
+                    return bool(subs[feature_key])
+            return bool(default)
+        entry = en_map.get(module_id, {})
+        if not bool(entry.get("enabled", False)):
+            return False
+        subs = entry.get("subfeatures")
+        if isinstance(subs, dict) and feature_key in subs:
+            return bool(subs[feature_key])
+        return bool(default)
+
+    def set_subfeature_enabled(self, module_id: str, feature_key: str, enabled: bool) -> Dict[str, Any]:
+        """設定指定 DLC 模組底下單一子功能的開關狀態並持久化。"""
+        state = self._load_state()
+        enabled_map = state.setdefault("enabled", {})
+        entry = enabled_map.setdefault(module_id, {"enabled": False, "name": module_id})
+        subs = entry.setdefault("subfeatures", {})
+        subs[str(feature_key)] = bool(enabled)
+        self._save_state(state)
+        self.refresh_agent_tool_registry()
+        return {"ok": True, "id": module_id, "feature": feature_key, "enabled": bool(enabled)}
+
+    def get_module_subfeatures(self, module_id: str, settings_raw: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """動態列出指定 DLC 模組可單獨開關的子功能清單（不寫死清單，依 FEATURE_TREE、module.json 或 plugin AST 動態產生）。"""
+        state = self._load_state()
+        en_map = state.get("enabled", {})
+        entry = en_map.get(module_id, {})
+        subs = entry.get("subfeatures") if isinstance(entry.get("subfeatures"), dict) else {}
+        out: List[Dict[str, Any]] = []
+
+        mod = self.get_module(module_id) or {}
+        if module_id in ("guardian", "guardian-antimalware", "official_security_shield") or mod.get("category") == "security":
+            # 合併 guardian 相關 ID 的既有子開關
+            merged_subs: Dict[str, bool] = {}
+            for gk in ("guardian", "official_security_shield", "guardian-antimalware", module_id):
+                s = en_map.get(gk, {}).get("subfeatures")
+                if isinstance(s, dict):
+                    merged_subs.update(s)
+            try:
+                from core.permissions import FEATURE_TREE, feature_enabled
+                cfg = settings_raw or {}
+                for parent_k, parent_name, _pdesc, children in FEATURE_TREE:
+                    for child_k, child_name, child_desc, _tools in children:
+                        # sandbox 屬於隨主程式內建之基礎隔離環境，不歸入資安 DLC 子功能清單
+                        if child_k == "sandbox":
+                            continue
+                        fkey = f"{parent_k}.{child_k}"
+                        cur = bool(merged_subs[fkey]) if fkey in merged_subs else bool(feature_enabled(cfg, parent_k, child_k))
+                        out.append({
+                            "key": fkey,
+                            "parent": parent_k,
+                            "child": child_k,
+                            "label": f"[{parent_name}] {child_name}",
+                            "description": child_desc,
+                            "enabled": cur,
+                        })
+                return out
+            except Exception:
+                pass
+
+        raw_feats = list(mod.get("features") or mod.get("capabilities") or mod.get("tools") or [])
+        seen_k = set()
+        for item in raw_feats:
+            k = str(item.get("id") or item.get("key") or item.get("name") or "") if isinstance(item, dict) else str(item)
+            if k:
+                seen_k.add(k)
+
+        # 1. 若已載入 plugin，動態讀取 TOOL_SPECS
+        plugin = self._loaded_plugins.get(module_id)
+        if plugin is not None and isinstance(getattr(plugin, "TOOL_SPECS", None), list):
+            for raw_s in plugin.TOOL_SPECS:
+                norm_s = self._normalize_tool_spec(raw_s)
+                if norm_s and norm_s["name"] not in seen_k:
+                    seen_k.add(norm_s["name"])
+                    raw_feats.append({"id": norm_s["name"], "name": norm_s["name"], "description": norm_s.get("description", "")})
+
+        # 2. 若未載入 plugin，從 entrypoints.plugin 以純 AST 靜態解析 TOOL_SPECS（零程式碼執行）
+        ep = mod.get("entrypoints") if isinstance(mod.get("entrypoints"), dict) else {}
+        plugin_rel = ep.get("plugin") or ep.get("agent_plugin")
+        folder_str = mod.get("folder_path")
+        if plugin_rel and folder_str and str(plugin_rel).endswith(".py"):
+            for ast_item in self._extract_tool_specs_ast(Path(folder_str) / str(plugin_rel)):
+                if ast_item["id"] not in seen_k:
+                    seen_k.add(ast_item["id"])
+                    raw_feats.append(ast_item)
+
+        # 3. 若仍無項目，退回 module.json 的 permissions 宣告清單
+        if not raw_feats and isinstance(mod.get("permissions"), list):
+            for perm in mod["permissions"]:
+                if isinstance(perm, dict) and perm.get("key"):
+                    raw_feats.append({
+                        "id": str(perm["key"]),
+                        "name": str(perm.get("title") or perm["key"]),
+                        "description": str(perm.get("why") or perm.get("what") or ""),
+                    })
+
+        for idx, item in enumerate(raw_feats):
+            if isinstance(item, dict):
+                fkey = str(item.get("id") or item.get("key") or item.get("name") or f"feat_{idx}")
+                label = str(item.get("name") or item.get("title") or fkey)
+                desc = str(item.get("description") or "")
+            else:
+                fkey = str(item).strip()
+                label = fkey
+                desc = ""
+            if not fkey:
+                continue
+            out.append({
+                "key": fkey,
+                "label": label,
+                "description": desc,
+                "enabled": bool(subs.get(fkey, True)),
+            })
+        return out
+
     def set_module_enabled(self, module_id: str, enabled: bool) -> Dict[str, Any]:
         """使用者閱讀權限說明並確認後，啟用或停用指定選配模組"""
         mod = self.get_module(module_id)
@@ -121,11 +327,20 @@ class AddonModuleManager:
         state = self._load_state()
         enabled_map = state.setdefault("enabled", {})
         now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+        prev_entry = enabled_map.get(module_id, {}) if isinstance(enabled_map.get(module_id), dict) else {}
         enabled_map[module_id] = {
+            **prev_entry,
             "enabled": bool(enabled),
             "name": mod.get("name", module_id),
-            "consented_at": now_iso if enabled else enabled_map.get(module_id, {}).get("consented_at", ""),
+            "consented_at": now_iso if enabled else prev_entry.get("consented_at", ""),
         }
+        # 同步 guardian / guardian-antimalware 別名狀態，避免兩邊開關不同步
+        if module_id in ("guardian", "guardian-antimalware"):
+            alias_id = "guardian" if module_id == "guardian-antimalware" else "guardian-antimalware"
+            if alias_id in enabled_map or not enabled:
+                alias_prev = enabled_map.get(alias_id) if isinstance(enabled_map.get(alias_id), dict) else {}
+                if alias_prev or alias_id in enabled_map:
+                    enabled_map[alias_id] = {**alias_prev, "enabled": bool(enabled)}
         self._save_state(state)
 
         if not enabled:
@@ -274,12 +489,31 @@ class AddonModuleManager:
                 guides.append(text)
         return "\n\n".join(guides)
 
+    @staticmethod
+    def _normalize_tool_spec(spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """統一將外部 DLC 可能使用的 OpenAI `{"type":"function","function":{...}}` 正規化為系統標準中性格式。"""
+        if not isinstance(spec, dict):
+            return None
+        if "name" in spec:
+            return spec
+        fn = spec.get("function")
+        if isinstance(fn, dict) and fn.get("name"):
+            return {
+                "name": fn["name"],
+                "description": fn.get("description", ""),
+                "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+            }
+        return None
+
     def get_enabled_tool_specs(self) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
-        for _mod_id, plugin in self.get_active_plugins():
+        for mod_id, plugin in self.get_active_plugins():
             mod_specs = getattr(plugin, "TOOL_SPECS", None)
             if isinstance(mod_specs, list):
-                specs.extend(mod_specs)
+                for raw_s in mod_specs:
+                    norm_s = self._normalize_tool_spec(raw_s)
+                    if norm_s is not None and self.is_subfeature_enabled(mod_id, norm_s["name"], default=True):
+                        specs.append(norm_s)
         return specs
 
     def get_enabled_tool_names(self) -> Set[str]:
@@ -293,14 +527,16 @@ class AddonModuleManager:
 
     def get_enabled_read_only_names(self) -> Set[str]:
         ro: Set[str] = set()
-        for _mod_id, plugin in self.get_active_plugins():
+        for mod_id, plugin in self.get_active_plugins():
             mod_ro = getattr(plugin, "READ_ONLY", None)
             if isinstance(mod_ro, (set, list, tuple)):
-                ro.update(mod_ro)
+                for tname in mod_ro:
+                    if self.is_subfeature_enabled(mod_id, str(tname), default=True):
+                        ro.add(tname)
         return ro
 
     def run_addon_tool(self, name: str, args: Dict[str, Any], brain=None) -> Optional[str]:
-        for _mod_id, plugin in self.get_active_plugins():
+        for mod_id, plugin in self.get_active_plugins():
             mod_specs = getattr(plugin, "TOOL_SPECS", [])
             names = {
                 (s.get("name") or (s.get("function") or {}).get("name"))
@@ -308,6 +544,8 @@ class AddonModuleManager:
                 if isinstance(s, dict)
             }
             if name in names and hasattr(plugin, "run_tool"):
+                if not self.is_subfeature_enabled(mod_id, name, default=True):
+                    return None
                 res = plugin.run_tool(name, args, brain=brain)
                 return str(res)
         return None

@@ -21,8 +21,8 @@ class ToolCallECC:
     TOOL_SCHEMAS = {
         "inspect_accessibility_tree": {
             "required": [],
-            "optional": ["hwnd", "max_depth", "max_nodes"],
-            "types": {"hwnd": int, "max_depth": int, "max_nodes": int},
+            "optional": ["hwnd", "max_depth", "max_nodes", "query"],
+            "types": {"hwnd": int, "max_depth": int, "max_nodes": int, "query": str},
             "description": "透過 Windows 無障礙 API (UIA) 提取視窗結構樹與控制項 ID，代替截圖",
         },
         "ui_invoke": {
@@ -66,6 +66,20 @@ class ToolCallECC:
             "types": {"question": str},
             "description": "主螢幕全螢幕截圖與視覺座標分析 (Set-of-Mark Grid)",
         },
+        "watch_video": {
+            "required": [],
+            "optional": [
+                "source", "file_path", "hwnd", "duration_sec", "sample_interval",
+                "start_sec", "end_sec", "max_frames", "extract_subtitles", "question",
+            ],
+            "types": {
+                "source": str, "file_path": str, "hwnd": int,
+                "duration_sec": float, "sample_interval": float,
+                "start_sec": float, "end_sec": float,
+                "max_frames": int, "extract_subtitles": bool, "question": str,
+            },
+            "description": "通用影片觀察與時間軸分鏡視覺分析（支援本機影片檔、正在播放視窗或螢幕畫面，自動抽關鍵幀與字幕）",
+        },
         "click_screen": {
             "required": ["x", "y"],
             "optional": ["button", "double", "target_label"],
@@ -98,15 +112,25 @@ class ToolCallECC:
         },
         "dispatch_ai_coding_prompt": {
             "required": ["tool_hint", "prompt_text"],
-            "optional": ["press_enter", "read_back_response", "response_wait_seconds"],
+            "optional": ["press_enter", "read_back_response", "response_wait_seconds", "wait_for_reply",
+                         "max_wait_seconds", "stable_seconds", "workspace_dir", "allow_edits", "prefer",
+                         "purpose", "plan"],
             "types": {
                 "tool_hint": str,
                 "prompt_text": str,
                 "press_enter": bool,
                 "read_back_response": bool,
                 "response_wait_seconds": float,
+                "wait_for_reply": bool,
+                "max_wait_seconds": float,
+                "stable_seconds": float,
+                "workspace_dir": str,
+                "allow_edits": bool,
+                "prefer": str,
+                "purpose": str,
+                "plan": str,
             },
-            "description": "自動尋找本機已開啟的 AI 編碼工具視窗（antigravity|vscode|codex|claude_code|cursor）並送出提示詞，可選擇讀回其結構樹作為回覆快照",
+            "description": "自動尋找本機已開啟的 AI 編碼工具視窗（antigravity|vscode|codex|claude_code|cursor）並送出提示詞；wait_for_reply=true 會等對方回答完並讀回回答文字（AI 對 AI）",
         },
         "run_background_shell": {
             "required": ["command"],
@@ -146,9 +170,9 @@ class ToolCallECC:
         },
         "sandbox_execute": {
             "required": ["command"],
-            "optional": ["timeout"],
-            "types": {"command": str, "timeout": float},
-            "description": "在受隔離的 Job Object 沙箱中執行指令",
+            "optional": ["timeout", "allow_network"],
+            "types": {"command": str, "timeout": float, "allow_network": bool},
+            "description": "在 Windows AppContainer 隔離沙箱中執行 PowerShell 指令（讀不到使用者檔案、預設不能連網）",
         },
         "scan_antivirus": {
             "required": ["target_path"],
@@ -184,11 +208,17 @@ class ToolCallECC:
             "optional": [],
             "description": "列出本機所有已載入的技能模組清單",
         },
+        "open_url_for_user": {
+            "required": ["url"],
+            "optional": [],
+            "types": {"url": str},
+            "description": "在使用者畫面上的預設瀏覽器打開網頁給使用者看（使用者要自己逛、看、購物、操作時用；browser_navigate 開的背景瀏覽器使用者看不到）",
+        },
         "browser_navigate": {
             "required": ["url"],
             "optional": [],
             "types": {"url": str},
-            "description": "操控真實無頭/擬人瀏覽器導航至指定網址",
+            "description": "在 Syntra 自己的背景瀏覽器開啟網址（看不到使用者已開的分頁與登入狀態；使用者已開好的網頁請用 ocr_screen + click_screen 操作該視窗）",
         },
         "browser_screenshot": {
             "required": [],
@@ -199,7 +229,7 @@ class ToolCallECC:
         "browser_extract": {
             "required": [],
             "optional": [],
-            "description": "智慧提取當前網頁文字、層級結構與可互動元件",
+            "description": "提取 Syntra 自己瀏覽器中目前網頁的文字與可互動元件（不是使用者畫面上的瀏覽器）",
         },
         "browser_click": {
             "required": ["selector_or_text"],
@@ -262,6 +292,12 @@ class ToolCallECC:
         "web_type": "browser_type",
         "type_web": "browser_type",
         "close_browser": "browser_close",
+        # 影片觀察與分析
+        "analyze_video": "watch_video",
+        "view_video": "watch_video",
+        "read_video": "watch_video",
+        "inspect_video": "watch_video",
+        "video_watch": "watch_video",
         # Skill / 技能生態
         "add_skill": "install_skill",
         "create_skill": "install_skill",
@@ -333,6 +369,9 @@ class ToolCallECC:
         "ask_codex": "dispatch_ai_coding_prompt",
         "ask_claude_code": "dispatch_ai_coding_prompt",
         "ask_cursor": "dispatch_ai_coding_prompt",
+        "ask_ai_peer": "dispatch_ai_coding_prompt",
+        "ask_ai": "dispatch_ai_coding_prompt",
+        "delegate_to_ai": "dispatch_ai_coding_prompt",
         # 資安與通報
         "antivirus": "scan_antivirus",
         "scan": "scan_antivirus",
@@ -349,6 +388,33 @@ class ToolCallECC:
     # 欄位別名映射
     TOOL_KEY_ALIASES = ["tool", "name", "action", "function", "tool_name", "call", "command_name"]
     ARGS_KEY_ALIASES = ["args", "parameters", "params", "arguments", "input", "payload", "inputs", "data"]
+
+    @classmethod
+    def sync_specs(cls, specs: List[Dict[str, Any]]) -> None:
+        """動態將執行期掛載的所有工具定義同步至 TOOL_SCHEMAS，確保本地模型文字協議或救援機制認得全部工具。"""
+        type_map = {"string": str, "integer": int, "number": float, "boolean": bool}
+        for spec in specs or []:
+            if not isinstance(spec, dict):
+                continue
+            fn = spec.get("function") or spec
+            name = fn.get("name")
+            if not name or name in cls.TOOL_SCHEMAS:
+                continue
+            params = fn.get("parameters") or {}
+            props = params.get("properties") or {}
+            reqs = list(params.get("required") or [])
+            opts = [k for k in props if k not in reqs]
+            types_dict = {
+                k: type_map[v.get("type")]
+                for k, v in props.items()
+                if isinstance(v, dict) and v.get("type") in type_map
+            }
+            cls.TOOL_SCHEMAS[name] = {
+                "required": reqs,
+                "optional": opts,
+                "types": types_dict,
+                "description": str(fn.get("description") or "")[:300],
+            }
 
     @classmethod
     def clean_and_repair_json(cls, raw_str: str) -> Tuple[Optional[Dict[str, Any]], List[str]]:
@@ -452,10 +518,16 @@ class ToolCallECC:
 
         # 判斷是否含有工具調用特徵 (包含 code block 或任何工具欄位別名)
         raw_lower = raw_text.lower()
+        # 只在「長得像呼叫」時才當工具呼叫：```tool_call 區塊、"tool": 之類的欄位、工具名稱(…) / 工具名稱 {…}、
+        # 或整段就是 JSON。最後回覆裡只是「提到」工具名稱（例如「我用 capture_desktop_screen 確認過」）是一般回覆，
+        # 以前會被當成格式錯誤的工具呼叫，連續幾次就把已經做完的任務判成卡住中止。
+        body = raw_lower.strip()
+        looks_json = body.startswith("{") or body.startswith("```json") or body.startswith("```\n{")
         has_tool_cue = (
             "```tool_call" in raw_lower
-            or any(f'"{alias}"' in raw_lower or f"'{alias}'" in raw_lower for alias in cls.TOOL_KEY_ALIASES)
-            or any(t in raw_lower for t in cls.TOOL_SCHEMAS.keys())
+            or any(re.search(rf"[\"']{re.escape(alias)}[\"']\s*:", raw_lower) for alias in cls.TOOL_KEY_ALIASES)
+            or any(re.search(rf"(?<![a-z0-9_]){re.escape(t)}\s*[({{]", raw_lower) for t in cls.TOOL_SCHEMAS.keys())
+            or (looks_json and any(t in raw_lower for t in cls.TOOL_SCHEMAS.keys()))
         )
         if not has_tool_cue:
             # 純對話回覆，不屬於工具調用

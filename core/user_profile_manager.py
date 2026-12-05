@@ -64,8 +64,10 @@ class UserProfileManager:
     """集中管理使用者個資、個人化記憶與雲端連回同步"""
 
     def __init__(self, base_dir: Optional[Path] = None, profile_dir: Optional[Path] = None):
-        self.base_dir = Path(base_dir) if base_dir else Path(__file__).resolve().parent.parent
-        self.legacy_data_dir = self.base_dir / "data"
+        from core import runtime_paths as _rp
+        self.base_dir = Path(base_dir) if base_dir else _rp.runtime_base_dir()
+        self._custom_base = bool(base_dir)
+        self.legacy_data_dir = (self.base_dir / "data") if base_dir else _rp.writable_data_dir()
         self.mount_config_file = self.legacy_data_dir / "user_profile_mount.json"
 
         # 決定個人資料夾實際位置（支援自訂掛載雲端同步資料夾）
@@ -78,7 +80,9 @@ class UserProfileManager:
         self._migrate_legacy_files()
 
     def _resolve_profile_dir(self) -> Path:
-        default_dir = self.base_dir / "user_profile"
+        from core import runtime_paths as _rp
+        # 使用者資訊放「文件\Syntra\user_profile」；測試或可攜模式指定 base_dir 時沿用 base_dir/user_profile
+        default_dir = (self.base_dir / "user_profile") if self._custom_base else _rp.writable_profile_dir()
         if self.mount_config_file.exists():
             try:
                 cfg = json.loads(self.mount_config_file.read_text(encoding="utf-8"))
@@ -258,7 +262,9 @@ class UserProfileManager:
         讓使用者把個資資料夾直接設在自己的本機雲端同步資料夾（如 Google Drive / OneDrive 資料夾），
         或還原為預設的 `user_profile/`。
         """
-        new_path = Path(new_dir).resolve() if new_dir.strip() else (self.base_dir / "user_profile")
+        from core import runtime_paths as _rp
+        default_dir = (self.base_dir / "user_profile") if self._custom_base else _rp.writable_profile_dir()
+        new_path = Path(new_dir).resolve() if new_dir.strip() else default_dir
         new_path.mkdir(parents=True, exist_ok=True)
 
         has_remote_data = (
@@ -750,7 +756,7 @@ def install_runtime_hooks() -> None:
 
         orig_hse_init = hse_mod.HabitSyncEngine.__init__
 
-        def _patched_hse_init(self, profile_path=None, snapshot_dir="data/cache_snapshots"):
+        def _patched_hse_init(self, profile_path=None, snapshot_dir=None):
             if profile_path is None or profile_path == "data/user_habit_profile.json":
                 profile_path = str(user_profile_manager.habit_profile_path)
             orig_hse_init(self, profile_path=profile_path, snapshot_dir=snapshot_dir)
@@ -782,7 +788,7 @@ def install_runtime_hooks() -> None:
         orig_sm_init = sm_mod.ScheduleManager.__init__
 
         def _patched_sm_init(self, config_path=None):
-            if config_path is None:
+            if config_path is None and not os.environ.get("SYNTRA_SCHEDULES_FILE"):   # 測驗用的獨立排程檔優先
                 config_path = user_profile_manager.schedules_path
             orig_sm_init(self, config_path=config_path)
 

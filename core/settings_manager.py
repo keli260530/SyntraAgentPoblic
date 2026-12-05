@@ -8,6 +8,19 @@ from typing import Any, Dict, List, Optional
 
 from core.permissions import default_permissions
 
+# 智慧路由「最後手段」：每個可用模型都失敗、也沒有快恢復的，才在餘額只付得起較短回覆的模型上縮短上限試一次
+SHORT_BUDGET_MIN, SHORT_BUDGET_MAX = 1024, 16384
+ROUTING_DEFAULTS: Dict[str, Any] = {"short_budget_enabled": True, "short_budget_min_tokens": 4096}
+
+
+def routing_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """讀出路由設定（缺的欄位用預設值補上）。"""
+    out = dict(ROUTING_DEFAULTS)
+    r = (raw or {}).get("routing")
+    if isinstance(r, dict):
+        out.update({k: r[k] for k in ROUTING_DEFAULTS if k in r})
+    return out
+
 
 class SettingsManager:
     """
@@ -15,8 +28,9 @@ class SettingsManager:
     """
 
     def __init__(self, data_dir: Optional[Path] = None):
-        self.base_dir = Path(__file__).resolve().parent.parent
-        self.data_dir = data_dir or (self.base_dir / "data")
+        from core import runtime_paths as _rp
+        self.base_dir = _rp.runtime_base_dir()
+        self.data_dir = Path(data_dir) if data_dir is not None else _rp.writable_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.settings_file = self.data_dir / "settings.json"
         self.audit_log_file = self.data_dir / "audit_log.jsonl"
@@ -115,6 +129,16 @@ class SettingsManager:
                 f"{token[:6]}...{token[-4:]}" if len(token) > 12 else ("已設定" if token else "")
             )
             disc.pop("bot_token", None)
+            tg = data.get("telegram") or {}
+            tok = str(tg.pop("bot_token", "") or "")
+            if tg or tok:
+                tg["has_bot_token"] = bool(tok)
+                data["telegram"] = tg
+            wh = data.get("webhook") or {}
+            sec = str(wh.pop("secret", "") or "")
+            if wh or sec:
+                wh["has_secret"] = bool(sec)
+                data["webhook"] = wh
         return data
 
     def get_raw(self) -> Dict[str, Any]:
@@ -156,17 +180,78 @@ class SettingsManager:
             if "bot_token" in d_in and d_in["bot_token"] and "..." not in str(d_in["bot_token"]):
                 self._settings["discord"]["bot_token"] = str(d_in["bot_token"]).strip()
 
+        # 治理等級與它管的單獨選項（空字串＝跟著治理等級）
+        if payload.get("governance_level") in ("relaxed", "balanced", "strict"):
+            self._settings["governance_level"] = payload["governance_level"]
+        for key, ok in (("answer_verification", ("", "off", "auto", "always")), ("ensemble_voting", ("", "off", "auto"))):
+            if key in payload and str(payload[key] or "") in ok:
+                if payload[key]:
+                    self._settings[key] = str(payload[key])
+                else:
+                    self._settings.pop(key, None)
+        if any(k in payload for k in ("governance_level", "answer_verification", "ensemble_voting")):
+            try:
+                from core import governance as _gov
+                _gov.apply_runtime(self._settings)
+            except Exception:
+                pass
+
+        # Telegram 雙向遠端（Token 只在有填新值時更新）
+        if isinstance(payload.get("telegram"), dict):
+            t_in, t_out = payload["telegram"], self._settings.setdefault("telegram", {})
+            for k in ("enabled", "notify_on_security"):
+                if k in t_in:
+                    t_out[k] = bool(t_in[k])
+            if "allowed_chat_ids" in t_in:
+                raw_ids = t_in["allowed_chat_ids"]
+                if isinstance(raw_ids, str):
+                    raw_ids = raw_ids.replace("，", ",").split(",")
+                t_out["allowed_chat_ids"] = [str(x).strip() for x in raw_ids or [] if str(x).strip()]
+            if str(t_in.get("bot_token") or "").strip():
+                t_out["bot_token"] = str(t_in["bot_token"]).strip()
+        # 通用 Webhook（密鑰由程式產生，只能「重新產生」不能手填）
+        if isinstance(payload.get("webhook"), dict):
+            w_in, w_out = payload["webhook"], self._settings.setdefault("webhook", {})
+            for k in ("enabled", "allow_task_field"):
+                if k in w_in:
+                    w_out[k] = bool(w_in[k])
+            if "host" in w_in and str(w_in["host"]).strip():
+                w_out["host"] = str(w_in["host"]).strip()
+            if "port" in w_in:
+                try:
+                    w_out["port"] = max(1024, min(65535, int(w_in["port"])))
+                except (TypeError, ValueError):
+                    pass
+            if "instructions" in w_in:
+                w_out["instructions"] = str(w_in["instructions"] or "")[:2000]
+            if w_in.get("regenerate_secret") or (w_out.get("enabled") and not w_out.get("secret")):
+                import secrets as _secrets
+                w_out["secret"] = _secrets.token_urlsafe(32)
+
         if "dnd" in payload and isinstance(payload["dnd"], dict):
             self._settings["dnd"].update(payload["dnd"])
 
         if "supervisor" in payload and isinstance(payload["supervisor"], dict):
             self._settings["supervisor"].update(payload["supervisor"])
 
+        if "routing" in payload and isinstance(payload["routing"], dict):
+            r_in, r_out = payload["routing"], self._settings.setdefault("routing", dict(ROUTING_DEFAULTS))
+            if "short_budget_enabled" in r_in:
+                r_out["short_budget_enabled"] = bool(r_in["short_budget_enabled"])
+            if "short_budget_min_tokens" in r_in:
+                try:
+                    n = int(r_in["short_budget_min_tokens"])
+                except (TypeError, ValueError):
+                    n = ROUTING_DEFAULTS["short_budget_min_tokens"]
+                r_out["short_budget_min_tokens"] = max(SHORT_BUDGET_MIN, min(SHORT_BUDGET_MAX, n))
+
         if "permissions" in payload and isinstance(payload["permissions"], dict):
             perms = self._settings.setdefault("permissions", default_permissions())
             for section in ("google_scopes", "agent", "features", "apps"):
                 if isinstance(payload["permissions"].get(section), dict):
                     perms.setdefault(section, {}).update(payload["permissions"][section])
+            if "precedent_auto_approve" in payload["permissions"]:  # 依前例自動核准開關
+                perms["precedent_auto_approve"] = bool(payload["permissions"]["precedent_auto_approve"])
 
         if "security" in payload and isinstance(payload["security"], dict):
             s_in = payload["security"]
