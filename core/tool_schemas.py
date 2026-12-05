@@ -22,7 +22,7 @@ _PY2JSON = {int: "integer", float: "number", bool: "boolean", str: "string", lis
 # 只讀、不改變任何狀態的工具：同一回合多個時可以並行執行
 READ_ONLY_TOOLS = {
     "list_windows", "inspect_accessibility_tree", "ui_read_text", "inspect_window_background",
-    "capture_desktop_screen", "web_search", "web_fetch", "audit_system_security",
+    "capture_desktop_screen", "watch_video", "web_search", "web_fetch", "audit_system_security",
     "get_network_defense_status", "list_installed_skills", "browser_extract", "browser_screenshot",
     "list_installed_software",
     "get_file_integrity_status", "get_anti_takeover_status", "get_storm_defense_status",

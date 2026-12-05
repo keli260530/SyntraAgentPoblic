@@ -34,7 +34,8 @@ except Exception:  # pragma: no cover
 from . import semantic_intent as _si
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data" / "tool_router"
+from core import runtime_paths as _rp_user  # 使用者資料一律放「文件\Syntra」，不放程式資料夾
+DATA_DIR = _rp_user.writable_data_dir("tool_router")  # 依使用者用法訓練出來的模型與使用紀錄
 MODEL_PATH = DATA_DIR / "model.npz"
 META_PATH = DATA_DIR / "model.json"
 USAGE_PATH = DATA_DIR / "usage.jsonl"
@@ -49,21 +50,41 @@ RUNTIME_EMBED_TIMEOUT = float(os.environ.get("SYNTRA_TOOL_ROUTER_TIMEOUT", "4"))
 # 不管分數如何都保留的基本工具（查資料、看畫面、跑指令、開軟體）
 ALWAYS_KEEP = (
     "web_search", "web_fetch", "run_background_shell", "list_windows", "capture_desktop_screen",
+    "watch_video",
     "read_local_file", "search_local_files", "list_installed_software", "launch_application",
-    "app_howto", "write_text_file", "open_file_in_app",  # 軟體操作知識庫：操作軟體前先查、寫檔一步完成
-    "research_app_howto", "type_in_app",  # 上網查操作方法；在已開啟的軟體裡輸入文字（read_app_help／save_app_knowledge 沒列出也照樣能執行）
+    "list_folder", "grep_files",  # 像檔案總管一樣找東西：列資料夾排序計數、逐檔搜尋文字
+    "get_system_info",  # 電腦規格與系統設定（不用解析 systeminfo）
+    "query_table",  # Excel／CSV 篩選加總計數（程式計算）
+    "app_howto", "write_text_file", "manage_files", "open_file_in_app",  # 軟體操作知識庫：操作軟體前先查、寫檔一步完成
+    "web_howto",  # 操作網頁前先查：通用網站參考＋使用者確認過的網站心得
+    "open_url_for_user",  # 使用者自己要看的網頁開在他畫面上的預設瀏覽器（背景瀏覽器使用者看不到）
+    "research_app_howto", "type_in_app", "read_app_document", "find_app_feature", "use_app_feature",  # 上網查操作方法；在已開啟的軟體裡輸入文字（read_app_help／save_app_knowledge 沒列出也照樣能執行）
+    "declare_long_running_task", "ask_other_ai",  # 長時間任務先告知系統；自己做不到時找其他 AI 幫忙
 )
 # 一起用才有意義的工具家族
 FAMILIES: Dict[str, Sequence[str]] = {
-    "ui": ("list_windows", "inspect_accessibility_tree", "ui_invoke", "ui_type", "ui_click", "ui_read_text"),
-    "screen": ("capture_desktop_screen", "click_screen", "type_text", "ocr_screen",
-               "computer_key", "computer_scroll", "computer_drag", "computer_wait"),
+    "ui": ("list_windows", "read_app_document", "read_local_file", "search_local_files",
+           "inspect_accessibility_tree", "ui_invoke", "ui_type", "ui_click", "ui_read_text"),
+    "app_doc": ("read_app_document", "read_local_file", "search_local_files", "ui_read_text",
+                "write_text_file", "open_file_in_app", "type_in_app",
+                "app_howto", "learn_app_ui", "find_app_feature", "use_app_feature",
+                "probe_app_interfaces", "list_demo_playbooks", "run_demo_playbook"),
+    "recall": ("recall_activity", "memory_search", "search_local_files", "read_local_file"),
+    "files": ("list_folder", "grep_files", "manage_files", "find_duplicate_files", "read_local_file", "search_local_files", "query_table"),
+    "screen": ("capture_desktop_screen", "watch_video", "click_screen", "type_text", "ocr_screen",
+               "computer_key", "computer_scroll", "computer_drag", "computer_wait", "computer_read_pages"),
     "browser": ("browser_navigate", "browser_screenshot", "browser_extract", "browser_click",
-                "browser_type", "browser_close"),
+                "browser_type", "browser_close", "web_howto", "open_url_for_user"),
     "gmail": ("gmail_list_messages", "gmail_read_message", "gmail_send_message"),
+    "credential": ("list_credentials", "fill_credential", "list_windows", "inspect_accessibility_tree", "ui_click"),
     "gcalendar": ("gcalendar_list_events", "gcalendar_create_event"),
     "gdrive": ("gdrive_search_files", "gdrive_upload_file"),
     "skills": ("list_installed_skills", "run_skill_script", "install_skill"),
+    "files": ("scan_files_for_organize", "apply_file_organization", "clean_up_files", "daily_undo_organize"),
+    "schedule": ("create_schedule", "list_schedules", "update_schedule", "delete_schedule",
+                 "run_schedule_now", "get_schedule_history", "report_schedule_result"),
+    "syntra_self": ("find_syntra_feature", "use_syntra_feature"),
+    "ghost": ("ghost_launch_app", "ghost_list_windows", "ghost_inspect_window", "ghost_click", "ghost_type", "ghost_key", "ghost_scroll", "ghost_close_app"),
 }
 _FAMILY_OF = {tool: fam for fam, tools in FAMILIES.items() for tool in tools if tool != "list_windows"
               and tool != "capture_desktop_screen"}
@@ -76,12 +97,19 @@ def enabled() -> bool:
 
 
 # ---------------------------------------------------------------- 嵌入
+def _active_embed_model() -> str:
+    """動態解析當前環境可用的本機嵌入模型，同時保留外部測試覆寫 _si.OLLAMA_EMBED_MODEL 的相容性。"""
+    if getattr(_si, "OLLAMA_EMBED_MODEL", "bge-m3") != "bge-m3":
+        return _si.OLLAMA_EMBED_MODEL
+    return _si._resolve_embed_model()
+
+
 def embed(texts: Sequence[str], timeout: float = 60.0) -> Optional["np.ndarray"]:
-    """用本機 Ollama 嵌入模型把文字算成向量。失敗回傳 None。"""
+    """用本機動態探測之嵌入模型把文字算成向量。失敗回傳 None。"""
     if np is None or not texts:
         return None
     try:
-        body = json.dumps({"model": _si.OLLAMA_EMBED_MODEL, "input": list(texts),
+        body = json.dumps({"model": _active_embed_model(), "input": list(texts),
                            "keep_alive": _si._EMBED_KEEP_ALIVE}).encode("utf-8")
         req = urllib.request.Request(_si.OLLAMA_EMBED_URL, data=body,
                                      headers={"Content-Type": "application/json"})
@@ -145,7 +173,7 @@ def save_model(W, b, mu, labels: List[str], meta: Dict[str, Any]) -> None:
     tmp = MODEL_PATH.with_suffix(".tmp.npz")
     np.savez_compressed(tmp, W=W.astype(np.float16), b=b.astype(np.float32), mu=mu.astype(np.float32))
     os.replace(tmp, MODEL_PATH)
-    META_PATH.write_text(json.dumps({**meta, "labels": labels, "embed_model": _si.OLLAMA_EMBED_MODEL},
+    META_PATH.write_text(json.dumps({**meta, "labels": labels, "embed_model": _active_embed_model()},
                                     ensure_ascii=False, indent=2), encoding="utf-8")
     _state["mtime"] = None
 
@@ -166,7 +194,7 @@ def load_model() -> Optional[Dict[str, Any]]:
         with np.load(MODEL_PATH) as z:
             W, b, mu = z["W"].astype(np.float32), z["b"].astype(np.float32), z["mu"].astype(np.float32)
         labels = list(meta["labels"])
-        if meta.get("embed_model") == _si.OLLAMA_EMBED_MODEL and W.shape == (mu.shape[0], len(labels)):
+        if meta.get("embed_model") == _active_embed_model() and W.shape == (mu.shape[0], len(labels)):
             model = {"W": W, "b": b, "mu": mu, "labels": labels, "meta": meta}
     except Exception:
         model = None
@@ -211,20 +239,85 @@ def rank_sync(text: str, timeout: float = RUNTIME_EMBED_TIMEOUT) -> Optional[Dic
             "confidence": float(p[int(order[0])])}
 
 
+_zero_shot_cache: Dict[Tuple[str, ...], Any] = {}
+
+
+def rank_zero_shot_semantic(text: str, specs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """
+    零樣本動態語意工具檢索器 (Zero-Shot Semantic Tool Retriever)：
+    當使用者電腦尚未訓練 `model.npz`、未安裝 Ollama 嵌入模型，或有動態新增之工具時，
+    直接依當前所有工具的 Schema 描述與種子語料建構子詞元張量空間，確保任何環境下本機小模型皆能精準篩選工具。
+    """
+    clean = (text or "").strip()
+    if not clean or len(specs) < 25:
+        return None
+    try:
+        from core.semantic_engine import SemanticConceptSpace
+        spec_key = tuple(str(s.get("name") or "") for s in specs if s.get("name"))
+        space = _zero_shot_cache.get(spec_key)
+        if space is None:
+            anchors: Dict[str, List[str]] = {}
+            seeds = {}
+            if SEED_PATH.exists():
+                try:
+                    seeds = json.loads(SEED_PATH.read_text(encoding="utf-8")).get("single") or {}
+                except Exception:
+                    seeds = {}
+            for s in specs:
+                name = str(s.get("name") or "").strip()
+                if not name:
+                    continue
+                desc = str(s.get("description") or "").strip()
+                props = " ".join((s.get("parameters") or {}).get("properties", {}).keys())
+                sents = [f"{name.replace('_', ' ')} {props} {desc[:280]}"]
+                for seed_txt in (seeds.get(name) or [])[:6]:
+                    sents.append(str(seed_txt))
+                anchors[name] = sents
+            if seeds.get(NONE_LABEL):
+                anchors[NONE_LABEL] = [str(x) for x in seeds[NONE_LABEL][:8]]
+            space = SemanticConceptSpace(anchors, temperature=0.07)
+            if len(_zero_shot_cache) > 8:
+                _zero_shot_cache.clear()
+            _zero_shot_cache[spec_key] = space
+
+        res = space.query(clean, prefer_neural=False)
+        if not res.ranked or res.margin < 0.015:
+            return None
+        top_prob = float(res.probabilities.get(res.top_label or "", 0.0))
+        return {
+            "ranked": [lbl for lbl, _ in res.ranked],
+            "probs": res.probabilities,
+            "confidence": max(top_prob, min(0.95, 0.15 + res.margin * 2.5)),
+            "labels": list(spec_key) + ([NONE_LABEL] if NONE_LABEL in res.probabilities else []),
+        }
+    except Exception:
+        return None
+
+
 async def select_specs(text: str, specs: List[Dict[str, Any]], keep: Iterable[str] = ()
                        ) -> Optional[Dict[str, Any]]:
     """替這句話挑工具。回傳 {"specs": 篩選後清單, "top": 前幾名, "confidence"}；
-    不該篩（沒模型、沒把握、省不了多少）時回傳 None。"""
-    if not enabled() or load_model() is None:
+    優先使用本機訓練分類器；若無訓練模型且工具池龐大 (>=25)，自動啟用零樣本語意張量檢索。"""
+    if not enabled() or not (text or "").strip():
         return None
-    try:
-        res = await asyncio.to_thread(rank_sync, text)
-    except Exception:
-        res = None
+    trained_model = load_model()
+    res = None
+    trained_labels: Iterable[str] = ()
+    if trained_model is not None:
+        try:
+            res = await asyncio.to_thread(rank_sync, text)
+            trained_labels = trained_model["labels"]
+        except Exception:
+            res = None
+    elif len(specs) >= 25:
+        res = await asyncio.to_thread(rank_zero_shot_semantic, text, specs)
+        if res:
+            trained_labels = res.get("labels", ())
+
     if not res or res["confidence"] < MIN_CONFIDENCE:
         return None
     names = [s["name"] for s in specs]
-    picked = set(pick_from_ranking(res["ranked"], names, load_model()["labels"], keep, top_k=TOP_K))
+    picked = set(pick_from_ranking(res["ranked"], names, trained_labels, keep, top_k=TOP_K))
     if len(picked) > len(names) * 0.7:      # 幾乎沒省到，不值得讓模型的提示詞快取失效
         return None
     return {"specs": [s for s in specs if s["name"] in picked],
@@ -266,8 +359,28 @@ def builtin_specs() -> List[Dict[str, Any]]:
     from .tool_schemas import build_tool_specs
     from .local_tools import TOOL_SPECS as local_specs
     from .computer_use import TOOL_SPECS as cu_specs
+    from .app_skills import TOOL_SPECS as app_specs
+    from .smart_file_organizer import TOOL_SPECS as file_specs
     from .long_term_memory import TOOL_SPECS as mem_specs
-    return build_tool_specs(AgentBrain.SYSTEM_PROMPT) + list(mem_specs) + list(local_specs) + list(cu_specs)
+    from .ghost_desktop_worker import TOOL_SPECS as ghost_specs
+    from .credential_tools import TOOL_SPECS as cred_specs
+    from .git_tools import TOOL_SPECS as git_specs
+    from .custom_tools import TOOL_SPECS as custom_specs
+    from .web_insights import TOOL_SPEC as web_spec
+    from .schedule_tools import TOOL_SPECS as sched_specs
+    return list(sched_specs) + (
+        [web_spec] +
+        build_tool_specs(AgentBrain.SYSTEM_PROMPT)
+        + list(mem_specs)
+        + list(local_specs)
+        + list(cu_specs)
+        + list(app_specs)
+        + list(file_specs)
+        + list(ghost_specs)
+        + list(cred_specs)
+        + list(git_specs)
+        + list(custom_specs)
+    )
 
 
 def load_examples(specs: List[Dict[str, Any]], include_usage: bool = True, usage_limit: int = 2000

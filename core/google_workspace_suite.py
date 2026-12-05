@@ -51,11 +51,14 @@ class GoogleWorkspaceSuite:
 
     def __init__(
         self,
-        token_path: str = "data/google_token.json",
-        creds_path: str = "data/credentials.json"
+        token_path: Optional[str] = None,
+        creds_path: Optional[str] = None,
     ):
-        self.token_path = token_path
-        self.creds_path = creds_path
+        from . import runtime_paths as _rp
+        data_dir = _rp.writable_data_dir()
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.token_path = str(token_path or (data_dir / "google_token.json"))
+        self.creds_path = str(creds_path or (data_dir / "credentials.json"))
         self.creds: Optional[Any] = None
         self._services: Dict[str, Any] = {}
         self._try_authenticate()

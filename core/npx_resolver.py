@@ -38,25 +38,51 @@ def _package_name(spec: str) -> str:
     return spec[:at] if at > 0 else spec
 
 
+def _candidate_npx_cache_roots(cache_root: Optional[Path] = None) -> List[Path]:
+    if cache_root is not None:
+        return [Path(cache_root)]
+    from core import runtime_paths as _rp
+    roots: List[Path] = []
+    seen = set()
+    for env_k in ("npm_config_cache", "NPM_CONFIG_CACHE"):
+        v = (os.environ.get(env_k) or "").strip()
+        if v:
+            p = Path(_rp.expand_path(v)) / "_npx"
+            if str(p).lower() not in seen:
+                seen.add(str(p).lower())
+                roots.append(p)
+    for base in (
+        _rp.local_appdata_dir() / "npm-cache" / "_npx",
+        _rp.appdata_dir() / "npm-cache" / "_npx",
+        Path.home() / ".npm" / "_npx",
+    ):
+        if str(base).lower() not in seen:
+            seen.add(str(base).lower())
+            roots.append(base)
+    return roots
+
+
 def find_cached_entry(package: str, cache_root: Optional[Path] = None) -> Optional[Path]:
-    root = cache_root or Path(os.environ.get("LOCALAPPDATA", "")) / "npm-cache" / "_npx"
     candidates = []
-    for pj in glob.glob(str(root / "*" / "node_modules" / Path(package) / "package.json")):
-        try:
-            meta = json.loads(Path(pj).read_text(encoding="utf-8"))
-        except Exception:
+    for root in _candidate_npx_cache_roots(cache_root):
+        if not root.is_dir():
             continue
-        bin_field = meta.get("bin")
-        if isinstance(bin_field, str):
-            rel = bin_field
-        elif isinstance(bin_field, dict) and bin_field:
-            short = package.split("/")[-1]
-            rel = bin_field.get(short) or next(iter(bin_field.values()))
-        else:
-            continue
-        entry = (Path(pj).parent / rel).resolve()
-        if entry.exists():
-            candidates.append((Path(pj).stat().st_mtime, entry))
+        for pj in glob.glob(str(root / "*" / "node_modules" / Path(package) / "package.json")):
+            try:
+                meta = json.loads(Path(pj).read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            bin_field = meta.get("bin")
+            if isinstance(bin_field, str):
+                rel = bin_field
+            elif isinstance(bin_field, dict) and bin_field:
+                short = package.split("/")[-1]
+                rel = bin_field.get(short) or next(iter(bin_field.values()))
+            else:
+                continue
+            entry = (Path(pj).parent / rel).resolve()
+            if entry.exists():
+                candidates.append((Path(pj).stat().st_mtime, entry))
     return max(candidates)[1] if candidates else None
 
 

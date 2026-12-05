@@ -83,11 +83,23 @@ def detect_admin() -> bool:
 
 
 def detect_wdk() -> bool:
-    root = Path(r"C:\Program Files (x86)\Windows Kits\10\Include")
-    try:
-        return any((p / "km").is_dir() for p in root.iterdir())
-    except OSError:
-        return False
+    import os
+
+    candidates = []
+    sdk_dir = os.environ.get("WindowsSdkDir")
+    if sdk_dir:
+        candidates.append(Path(sdk_dir) / "Include")
+    for env_k in ("ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(env_k)
+        if base:
+            candidates.append(Path(base) / "Windows Kits" / "10" / "Include")
+    for root in candidates:
+        try:
+            if root.is_dir() and any((p / "km").is_dir() for p in root.iterdir()):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def detect(project_root: Path) -> Environment:

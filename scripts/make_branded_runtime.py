@@ -159,11 +159,22 @@ def build(out: Path, icon: Optional[Path] = DEFAULT_ICON) -> Path:
     shutil.copy2(src, tmp)
     brand_exe(tmp, icon if icon and icon.exists() else None)
     target = out / EXE_NAME
+    old_bak = out / (EXE_NAME + ".old")
+    try:
+        old_bak.unlink(missing_ok=True)
+    except Exception:
+        pass
     try:
         os.replace(tmp, target)
     except PermissionError as e:
-        tmp.unlink(missing_ok=True)
-        raise PermissionError(f"{target} 正在執行中，請先退出 Syntra 再重建") from e
+        # Windows NTFS 支援將執行中的 .exe 改名為 .old，再將新版 .new 換上（下次啟動即生效）
+        try:
+            if target.exists():
+                os.replace(target, old_bak)
+            os.replace(tmp, target)
+        except PermissionError:
+            tmp.unlink(missing_ok=True)
+            raise PermissionError(f"{target} 正在執行中，請先退出 Syntra 再重建") from e
     for dll in base.glob("*.dll"):  # python3.dll、python3XX.dll、vcruntime140*.dll
         try:
             shutil.copy2(dll, out / dll.name)

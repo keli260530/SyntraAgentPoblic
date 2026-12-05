@@ -24,7 +24,9 @@ from core.user_profile_manager import user_profile_manager
 DAILY_TOOL_SPECS: List[Dict[str, Any]] = [
     {
         "name": "daily_organize_files",
-        "description": "整理桌面 (desktop) 或下載資料夾 (downloads) 散落的檔案，自動按類別（圖片與截圖、文件與帳單、壓縮檔、安裝包、影音、程式碼）歸檔至子資料夾，並支援 dry_run 預覽與事後一鍵還原。",
+        "description": "（舊式快速整理，只看副檔名分成圖片／文件／壓縮檔等類別。使用者要整理檔案時，"
+                       "請改用 scan_files_for_organize 看內容、再用 apply_file_organization 依主題分組並取跟內容有關的資料夾名稱。）"
+                       "支援 dry_run 預覽與事後一鍵還原。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -102,13 +104,18 @@ def _history_log_path() -> Path:
 
 
 def organize_directory(target: str, dry_run: bool = False) -> Dict[str, Any]:
+    from core import runtime_paths as _rp
     t_low = (target or "downloads").strip().lower()
-    if t_low == "downloads":
-        folder = Path.home() / "Downloads"
-    elif t_low == "desktop":
-        folder = Path.home() / "Desktop"
+    if t_low in ("downloads", "下載", "下載區"):
+        folder = _rp.downloads_dir()
+    elif t_low in ("desktop", "桌面"):
+        folder = _rp.desktop_dir()
+    elif t_low in ("documents", "文件"):
+        folder = _rp.documents_dir()
+    elif t_low in ("videos", "影片"):
+        folder = _rp.videos_dir()
     else:
-        folder = Path(target).expanduser().resolve()
+        folder = Path(_rp.expand_path(target)).resolve()
 
     if not folder.exists() or not folder.is_dir():
         return {"ok": False, "error": f"目標資料夾不存在：{folder}"}
@@ -330,7 +337,10 @@ def switch_workspace_scene(
     }
 
 
-def generate_wellbeing_report(hours: int = 12, db_path: str = "data/episodic_timeline.db") -> Dict[str, Any]:
+def generate_wellbeing_report(hours: int = 12, db_path: str = "") -> Dict[str, Any]:
+    if not db_path:
+        from core import runtime_paths as _rp_user
+        db_path = str(_rp_user.writable_data_dir() / "episodic_timeline.db")
     hours = max(1, min(int(hours or 12), 168))
     since_ts = time.time() - hours * 3600
     buckets = {"開發與工作": 0.0, "瀏覽器與查詢": 0.0, "通訊與協作": 0.0, "影音與娛樂": 0.0, "其他日常": 0.0}

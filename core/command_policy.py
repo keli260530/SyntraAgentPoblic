@@ -42,15 +42,20 @@ _DESTRUCTIVE_RULES: List[Tuple[str, str]] = [
     (r"(?<![\w-])(invoke-expression|iex)(?![\w-])", "執行動態產生的程式碼"),
     (r"(?<![\w-])(invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|start-bitstransfer|certutil)(?![\w-])", "從網路下載或上傳"),
     (r"(?<![\w-])start-process\b.*-verb\s+runas", "要求系統管理員權限"),
+    (r"(?<![\w-])(start-process|saps)(?![\w-])", "啟動外部程式"),
     (r"-(enc|encodedcommand|e|ec)\s+[a-z0-9+/=]{16,}", "執行編碼混淆過的指令"),
-    (r"(?<![\w-])(python3?|py|node|deno|bun|ruby|perl)\s+(-c|-e|--eval)(?![\w-])", "執行內嵌程式碼"),
-    (r"(?<![\w-])(powershell|pwsh|cmd)(\.exe)?\s+(/c|-c|-command|/k)", "另開殼層執行指令"),
+    (r"(?<![\w-])(python3?|py|node|deno|bun|ruby|perl)\s+.*(-c|-e|--eval)(?![\w-])", "執行內嵌程式碼"),
+    (r"(?<![\w-])(powershell|pwsh)(\.exe)?\b.*\s-(enc|encodedcommand|c|command|f|file)(?![\w-])", "另開 PowerShell 執行指令或腳本"),
+    (r"(?<![\w-])cmd(\.exe)?\b.*\s/[ckr](?![\w-])", "另開 cmd 執行指令"),
+    (r"(?<![\w-])(add-type|invoke-command|icm)(?![\w-])", "動態編譯或遠端/腳本區塊執行"),
+    (r"\[[\w.]+\]::", "直接呼叫 .NET 靜態方法"),
     (r"(?<![\w-])(set-mppreference|add-mppreference|remove-mppreference)(?![\w-])", "變更 Defender 設定"),
     # ---- Linux（bash）常見的破壞性指令 ----
     (r"(?<![\w-])(chmod|chown|chgrp|ln|touch|truncate|dd|shred|tee|install|unlink|mkfs(\.\w+)?|mount|umount|crontab|systemctl|service|useradd|userdel|usermod|passwd|sudo|su|apt(-get)?|yum|dnf|pacman|brew|snap)(?![\w-])", "修改檔案、權限或系統（Linux）"),
     (r"(?<![\w-])sed\s+(-[a-z]*i|--in-place)", "直接改寫檔案內容（sed -i）"),
-    (r"(?<![\w-])find\s.*\s-(delete|exec|execdir|ok)(?![\w-])", "find 搭配刪除或執行其他指令"),
-    (r"(?<![\w-])(xargs|nohup|eval|exec|source|bash|sh|zsh)(?![\w-])", "另開殼層或間接執行指令"),
+    (r"(?<![\w-])find\s.*\s-(delete|exec|execdir|ok|okdir|fprint|fprintf|fls)(?![\w-])", "find 搭配刪除、寫檔或執行其他指令"),
+    (r"(?<![\w-])sort\b.*\s(-o|--output)(?![\w-])", "sort 將結果寫入檔案"),
+    (r"(?<![\w-])(xargs|nohup|eval|exec|source|bash|sh|zsh|wsl)(?![\w-])", "另開殼層或間接執行指令"),
     (r"(?<![\w-])(scp|rsync|ssh|nc|ncat|telnet|ftp|sftp)(?![\w-])", "遠端連線或傳輸檔案"),
 ]
 # 指令名稱前後不能緊鄰路徑或副檔名字元，避免 README.md 的「md」、C:\move 的「move」被誤判
@@ -64,7 +69,7 @@ _DESTRUCTIVE = [
 _READ_ONLY_HEADS = [
     r"get-[\w-]+", r"(dir|ls|gci|gi|gp|gc|cat|type|more|tree|pwd|gl|cd|sl|set-location|push-location|pop-location)",
     r"select-string|sls|findstr|find|where(\.exe)?|where-object|\?|select-object|select|sort-object|sort|group-object|measure-object|measure",
-    r"format-(table|list|wide)|ft|fl|out-string|out-host|write-output|write-host|echo|convertto-json|convertfrom-json|foreach-object|%",
+    r"format-(table|list|wide)|ft|fl|out-string|out-host|write-output|write-host|echo|convertto-json|convertfrom-json",
     r"test-path|resolve-path|split-path|join-path|test-connection|compare-object",
     r"whoami|hostname|ipconfig|systeminfo|tasklist|ver|date|time|ping|nslookup|tracert|netstat|route\s+print|arp\s+-a",
     r"git\s+(status|log|diff|show|blame|branch|remote|rev-parse|ls-files|describe|shortlog|config\s+--get|tag)",
@@ -75,9 +80,17 @@ _READ_ONLY_HEADS = [
     r"head|tail|wc|grep|egrep|fgrep|rg|less|file|stat|du|df|uname|basename|dirname|realpath|readlink",
     r"uniq|cut|tr|column|nl|diff|cmp|id|uptime|free|ps|which|type|ll|la|true|false|printf",
 ]
-_READ_ONLY = re.compile(r"^\s*(&\s*)?(" + "|".join(_READ_ONLY_HEADS) + r")(?![\w-])", re.IGNORECASE)
+_READ_ONLY = re.compile(r"^\s*(" + "|".join(_READ_ONLY_HEADS) + r")(?![\w-])", re.IGNORECASE)
 
-_SPLIT = re.compile(r"\s*(?:;|\|\||&&|\||\r?\n)\s*")
+# 任何可能包裝/展開子指令、腳本區塊、混淆或重導向的語法，一律禁止被判定為 READ_ONLY
+_SAFE_REDIRECT_RE = re.compile(r"(?:\d?>&\d|\d?>\s*(?:\$null\b|nul\b))", re.IGNORECASE)
+_READ_ONLY_FORBIDDEN_RE = re.compile(
+    r"\$\(|`|\{|\}|<\(|>\(|\^|::|(?<!\d>)(?<!>)&(?!&)|[<>]",
+    re.IGNORECASE,
+)
+
+# 依 ; | && || & 換行 拆段（保留 2>&1 等重導向裡的 &）
+_SPLIT = re.compile(r"\s*(?:;|\|\||&&|\||(?<!\d>)(?<!>)&(?!&)|\r?\n)\s*")
 
 
 def split_segments(command: str) -> List[str]:
@@ -92,10 +105,38 @@ def classify_command(command: str) -> Tuple[str, str]:
     for rx, why in _DESTRUCTIVE:
         if rx.search(cmd):
             return DESTRUCTIVE, why
+    stripped_safe = _SAFE_REDIRECT_RE.sub("", cmd)
+    if _READ_ONLY_FORBIDDEN_RE.search(stripped_safe):
+        return UNKNOWN, "包含子指令展開、腳本區塊、重導向或特殊殼層符號"
     segs = split_segments(cmd)
     if segs and all(_READ_ONLY.match(s) for s in segs):
         return READ_ONLY, "只讀查詢指令"
     return UNKNOWN, "無法確認是否只讀的指令"
+
+
+# ---- 用指令模擬鍵盤／滑鼠：一律不准（不分執行模式）--------------------------------
+# 這類輸入會送到「當時在前景的任何視窗」，也會繞過多代理排隊用桌面、不准打進使用者檔案等保護。
+_SIMULATED_INPUT = re.compile(
+    r"sendkeys|sendwait\s*\(|keybd_event|sendinput|mouse_event|setcursorpos|appactivate|"
+    r"(?:post|send)message[aw]?\b.*\bwm_(?:key|char|sys|lbutton|rbutton)|"
+    r"pyautogui|pynput|pydirectinput|\bkeyboard\.(?:write|press|send|type)\b|\bmouse\.(?:click|move|press)\b|"
+    r"autoit|autohotkey|\.ahk\b|nircmdc?(?:\.exe)?\s+send|xdotool|ydotool|wtype\b",
+    re.IGNORECASE)
+
+
+def simulated_input(command: str) -> str:
+    """指令裡有模擬按鍵／滑鼠的寫法就回傳命中的片段，沒有回傳空字串。"""
+    m = _SIMULATED_INPUT.search(command or "")
+    if not m or classify_command(command)[0] == READ_ONLY:  # 例如 Select-String 搜尋 SendKeys 這個字只是查詢
+        return ""
+    return m.group(0)
+
+
+SIMULATED_INPUT_HINT = ("不能用指令模擬按鍵或滑鼠（SendKeys、keybd_event、pyautogui 之類）：這種輸入會打進當時在前景的任何視窗，"
+                        "也會繞過排隊用桌面與「不准打進使用者檔案」的保護。請改用 ui_type／ui_invoke（不必搶前景）、"
+                        "type_text／computer_key（會排隊用桌面）；滑鼠操作有內建工具：點擊用 click_screen／ui_click，"
+                        "按住拖曳（畫圖形、框選、移動、調整大小）用 computer_drag，滾輪用 computer_scroll；"
+                        "Word／Excel 的內容可用 office_write_section。這些工具都能用，不是做不到。")
 
 
 def needs_approval(level: str, execution_mode: str) -> bool:

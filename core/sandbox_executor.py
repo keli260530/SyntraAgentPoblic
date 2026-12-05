@@ -26,7 +26,10 @@ class SandboxExecutor:
     ]
 
     def __init__(self, sandbox_root: Optional[Path] = None):
-        self.sandbox_root = sandbox_root or (Path(__file__).resolve().parent.parent / "data" / "sandbox")
+        if sandbox_root is None:
+            from core import runtime_paths as _rp
+            sandbox_root = _rp.local_appdata_dir() / "Syntra_Runtime" / "sandbox"
+        self.sandbox_root = Path(sandbox_root)
         self.sandbox_root.mkdir(parents=True, exist_ok=True)
 
     def _get_clean_env(self, custom_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -72,15 +75,29 @@ class SandboxExecutor:
         except Exception:
             return None
 
+    @staticmethod
+    def _close_job(job) -> None:
+        try:
+            job.Close()
+        except Exception:
+            try:
+                import win32api
+                win32api.CloseHandle(job)
+            except Exception:
+                pass
+
     async def execute_in_sandbox(
         self,
         command: str,
         timeout: float = 30.0,
         max_memory_mb: int = 512,
         clean_scratch_after: bool = True,
+        allow_network: bool = False,
     ) -> Dict[str, Any]:
         """
         在 Job Object 與受控環境中執行腳本或指令。
+        優先用 Windows AppContainer 真隔離（讀不到使用者文件／AppData、解不開 DPAPI 金鑰、預設不能連網），
+        只能讀寫這次的沙箱暫存目錄；無法建立隔離時拒絕執行，不會默默改成一般權限執行。
         """
         session_id = f"box_{uuid.uuid4().hex[:8]}"
         scratch_dir = self.sandbox_root / session_id
@@ -94,6 +111,69 @@ class SandboxExecutor:
                 creationflags |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
 
             job = self._setup_job_object(max_memory_mb=max_memory_mb)
+            if job is None:
+                # 限制套不上就不執行：絕不在沒有記憶體／行程數限制的情況下默默照跑
+                return {
+                    "ok": False,
+                    "exit_code": -3,
+                    "output": "無法建立沙箱限制（Windows Job Object），為了安全沒有執行這個指令。",
+                    "session_id": session_id,
+                    "sandbox_dir": str(scratch_dir),
+                }
+            # ---- 1. AppContainer 真隔離（預設路徑）
+            try:
+                from core import appcontainer_launch as _ac
+                script = scratch_dir / "_syntra_box.ps1"
+                # PowerShell 在 AppContainer 裡無法解析使用者資料夾的上層路徑，用 PSDrive 把目前位置設到沙箱目錄
+                box_root = str(scratch_dir).replace("'", "''")
+                script.write_text(
+                    "\n".join([
+                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+                        f"$null = New-PSDrive -Name SyntraBox -PSProvider FileSystem -Root '{box_root}'",
+                        "Set-Location 'SyntraBox:/'",
+                        command,
+                        "",
+                    ]),
+                    encoding="utf-8-sig",
+                )
+                from core import runtime_paths as _rp
+                ps_exe = str(Path(_rp.system_root()) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+                ac_env = dict(clean_env)
+                ac_env["TEMP"] = ac_env["TMP"] = str(scratch_dir)
+                res = _ac.run_in_appcontainer(
+                    f'"{ps_exe}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{script}"',
+                    str(scratch_dir), ac_env, timeout, job_handle=int(job), allow_network=allow_network)
+            except Exception:
+                res = None
+            if res is not None:
+                self._close_job(job)
+                if res.get("timed_out"):
+                    return {"ok": False, "exit_code": -2,
+                            "output": f"沙箱執行超時（超過 {timeout} 秒限制），行程已安全強制熔斷終止！",
+                            "session_id": session_id, "sandbox_dir": str(scratch_dir), "isolation": "appcontainer"}
+                out = (res.get("stdout") or "") + (("\n" + res["stderr"]) if res.get("stderr") else "")
+                return {"ok": res.get("exit_code") == 0, "exit_code": res.get("exit_code"),
+                        "output": out.strip()[:10000], "session_id": session_id,
+                        "sandbox_dir": str(scratch_dir), "isolation": "appcontainer",
+                        "network": bool(allow_network)}
+            self._close_job(job)
+            try:
+                from core import appcontainer_launch as _ac2
+                why = _ac2.last_error
+            except Exception:
+                why = ""
+            return {
+                "ok": False,
+                "exit_code": -3,
+                "output": ("無法建立 Windows AppContainer 隔離環境" + (f"（{why}）" if why else "")
+                           + "，為了安全沒有執行這個指令（不會改用一般權限執行）。"),
+                "session_id": session_id,
+                "sandbox_dir": str(scratch_dir),
+                "isolation": "none",
+            }
+
+            # 先以「暫停」狀態建立行程，套上限制後才讓它開始跑，避免啟動瞬間衍生的子行程逃出限制
+            creationflags |= 0x00000004  # CREATE_SUSPENDED
 
             proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {command}"],
@@ -107,12 +187,25 @@ class SandboxExecutor:
                 creationflags=creationflags,
             )
 
-            if job:
+            import win32job
+            try:
+                win32job.AssignProcessToJobObject(job, int(proc._handle))
+                import psutil
+                psutil.Process(proc.pid).resume()
+            except Exception as e:
                 try:
-                    import win32job
-                    win32job.AssignProcessToJobObject(job, proc._handle)
+                    proc.kill()
+                    proc.communicate(timeout=5)
                 except Exception:
                     pass
+                self._close_job(job)
+                return {
+                    "ok": False,
+                    "exit_code": -3,
+                    "output": f"沙箱限制套用失敗（{e}），已終止行程，沒有執行這個指令。",
+                    "session_id": session_id,
+                    "sandbox_dir": str(scratch_dir),
+                }
 
             try:
                 stdout, stderr = proc.communicate(timeout=timeout)
@@ -125,7 +218,15 @@ class SandboxExecutor:
                     "sandbox_dir": str(scratch_dir),
                 }
             except subprocess.TimeoutExpired:
-                proc.kill()
+                # 整個 Job 一起終止：連同它衍生的子行程（只 kill 主行程會留下孤兒）
+                try:
+                    win32job.TerminateJobObject(job, 1)
+                except Exception:
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
                 return {
                     "ok": False,
                     "exit_code": -2,
@@ -133,6 +234,9 @@ class SandboxExecutor:
                     "session_id": session_id,
                     "sandbox_dir": str(scratch_dir),
                 }
+            finally:
+                # 關閉 Job（KILL_ON_JOB_CLOSE）：主行程結束後殘留的背景子行程也一併清掉
+                self._close_job(job)
 
         try:
             result = await asyncio.to_thread(_run)

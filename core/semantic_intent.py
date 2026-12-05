@@ -1,218 +1,190 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-語意意圖分類器 (Semantic Intent Classifier) — 向量版，取代關鍵字 NLU
-=====================================================================
-定位：這是「最差情況」的意圖判別層。正常路徑由大語言模型 (LLM) 判意圖；
-當 LLM 無法使用或失敗時，改用「向量語意相似度」判別，而不是用一堆
-容易誤觸發的關鍵字（例如「記憶體 / 行程 / 安全」會害每次提問都去掃毒）。
-
-做法：
-  1. 把使用者提示詞與各「意圖原型句」各自算成向量 (embedding)。
-  2. 用 cosine 相似度找最接近的意圖類別。
-  3. 回傳類別字串，交給 task_orchestrator 對應到實際的任務規劃。
-
-嵌入來源（免金鑰、離線優先）：
-  - 本地 Ollama 的嵌入模型（預設 nomic-embed-text），端點 /api/embed。
-  - 本地不可用時回傳 None => 呼叫端安全退回「一般對話」，絕不自動掃毒。
-
-★ 刻意不依賴專案的資安模組，也不需要 API 金鑰；只用標準庫 + numpy。
+語意意圖與多維需求向量分類器 (Semantic Intent & Demand Classifier) — 雙層張量版，零關鍵字 NLU
+===============================================================================================
+定位：
+1. 正常路徑由 LLM 直接語意拆解；當無可用 LLM 或前置零延遲分流時，使用連續語意張量空間判別。
+2. 雙層無縫自適應（適應任何電腦環境與模型安裝狀態，能力不下降）：
+   - 優先使用本機動態探測之神經嵌入模型 (`NeuralOllamaEmbeddingProvider`)，並具備暫時失敗自動冷卻重試（不永久鎖死）。
+   - 若電腦未安裝 Ollama 或未下載任何嵌入模型，自動無縫切換至 `SubwordTensorEmbeddingProvider`（2048 維多語系邊界感知子詞元張量），
+     絕不退化為脆弱的關鍵字規則表！
 """
+from __future__ import annotations
 
-import json
-import os
 import asyncio
-import urllib.request
-import urllib.error
+import os
+from typing import Dict, List, Optional, Sequence, Tuple
 
-try:
-    import numpy as np
-    _HAVE_NUMPY = True
-except Exception:
-    _HAVE_NUMPY = False
+from core import runtime_paths as _rp
+from core.semantic_engine import (
+    HAVE_NUMPY,
+    SemanticConceptSpace,
+    SemanticMatchResult,
+    shared_neural_provider,
+    shared_tensor_provider,
+)
 
-# 可用環境變數覆寫（預設本地 Ollama 的輕量嵌入模型）
-OLLAMA_EMBED_URL = os.environ.get("SYNTRA_EMBED_URL", "http://127.0.0.1:11434/api/embed")
-# 預設 bge-m3：多語、對中文短句意圖辨別力遠勝 nomic-embed-text（實測零誤判掃毒）。
-# 若未安裝可 `ollama pull bge-m3`，或用環境變數改回其他模型。
-OLLAMA_EMBED_MODEL = os.environ.get("SYNTRA_EMBED_MODEL", "bge-m3")
-# 逾時要夠長以容納『首次冷啟動載入模型』(可能數秒~十幾秒)；之後呼叫很快。
-_EMBED_TIMEOUT = float(os.environ.get("SYNTRA_EMBED_TIMEOUT", "30"))
-# 讓嵌入模型常駐記憶體，之後的 fallback 判別近乎即時。
+# 相容外部模組讀取之嵌入端點與動態模型解析
+OLLAMA_EMBED_URL = os.environ.get("SYNTRA_EMBED_URL") or f"{_rp.ollama_base_url()}/api/embed"
+_EXPLICIT_EMBED_MODEL = (os.environ.get("SYNTRA_EMBED_MODEL") or "").strip()
+OLLAMA_EMBED_MODEL = _EXPLICIT_EMBED_MODEL or "bge-m3"
+_EMBED_TIMEOUT = float(os.environ.get("SYNTRA_EMBED_TIMEOUT", "15"))
 _EMBED_KEEP_ALIVE = os.environ.get("SYNTRA_EMBED_KEEP_ALIVE", "30m")
 
-# 意圖類別 -> 代表性原型句（多句取平均，提升穩健度）。
-# 類別字串需與 task_orchestrator._semantic_decompose 的對應表一致。
-# 設計要點（針對中文短句嵌入辨別力弱）：
-#   - CHAT 原型避免用「幫我…」這種動作句（會把動作型提問吸過來）。
-#   - SECURITY 放入裸詞「掃毒」等，GOOGLE 放入「排行程/日曆」以免排程被誤判資安。
-INTENT_PROTOTYPES = {
+# 意圖類別原型描述（語意空間錨點）
+INTENT_PROTOTYPES: Dict[str, List[str]] = {
     "CHAT": [
         "你好嗎",
-        "謝謝你的說明",
-        "解釋一下什麼是量子力學",
-        "今天天氣如何",
-        "推薦一本好書",
-        "一加一等於多少",
-        "這個名詞是什麼意思",
+        "謝謝你的說明與解釋",
+        "解釋一下這個科學概念或演算法原理是什麼意思",
+        "今天心情很好祝我生日快樂",
+        "推薦幾本值得閱讀的書籍並比較差異",
+        "幫我翻譯這段英文句子並潤飾語氣",
+        "這個專有名詞的定義與背景故事是什麼",
     ],
     "SECURITY": [
-        "掃毒",
-        "電腦中毒了",
-        "有沒有病毒",
-        "偵測木馬與勒索軟體",
-        "清除惡意程式",
-        "殺掉可疑的進程",
-        "掃描記憶體注入",
-        "防毒巡檢",
+        "掃毒與檢查電腦安全",
+        "電腦好像中毒了幫我檢查有沒有惡意程式",
+        "偵測木馬與勒索軟體威脅",
+        "清除可疑惡意進程並隔離檔案",
+        "掃描記憶體注入與防毒巡檢",
+        "檢查系統開機啟動項安全性",
     ],
     "GOOGLE": [
-        "看 gmail 的信",
-        "寄一封郵件",
-        "我的日曆今天有什麼",
-        "排今天的行程",
-        "打開雲端硬碟",
-        "讀取 google 試算表",
+        "查看 gmail 信箱裡最新的郵件",
+        "寄一封電子郵件給同事",
+        "查看我的 google 日曆今天有哪些會議行程",
+        "在行事曆新增排定明天的活動行程",
+        "搜尋雲端硬碟裡的檔案或讀取試算表與文件",
     ],
     "DESKTOP": [
-        "看一下我的畫面",
-        "點這個視窗的按鈕",
-        "操作這個軟體介面",
-        "在應用程式裡輸入文字",
+        "看一下我目前的電腦螢幕畫面",
+        "點擊這個視窗上的按鈕控制項",
+        "操作桌面上的應用程式介面並填入文字",
+        "用滑鼠和鍵盤幫我操控電腦視窗完成步驟",
+        "開啟本機安裝的軟體應用程式",
     ],
     "AI_DISPATCH": [
-        "打開 claude 輸入提示",
-        "叫 vscode 的 ai 送出提示詞",
-        "把需求派送給 cursor",
-        "在 antigravity 下提示詞",
+        "打開 claude 視窗輸入這段提示詞",
+        "叫 vscode 裡面的 ai 助手執行這項需求",
+        "把這段開發需求派送給 cursor 視窗",
+        "在 antigravity 對話框送出提示詞",
     ],
     "CODE": [
-        "修這個 bug",
-        "跑 pytest 測試",
-        "改一段程式碼",
-        "用 git 看狀態",
-        "整理資料夾檔案",
+        "修復這段程式碼裡的 bug 與例外報錯",
+        "在背景終端機執行 pytest 單元測試驗證",
+        "重構專案模組架構並檢查 git 修改狀態",
+        "讀取本機檔案程式碼並原地修改函式邏輯",
+        "掃描並自動分類整理資料夾裡的檔案",
     ],
     "WEB": [
-        "上網搜尋最新消息",
-        "查一下資料",
-        "打開這個網址",
-        "查產品官網",
-        "找 api 文件",
+        "上網搜尋最新的官方文件與新聞資訊",
+        "查詢這個技術問題的權威資料來源",
+        "打開瀏覽器前往這個網址擷取網頁內容",
+        "檢索產品官方網站規格與 API 參考手冊",
+        "幫我查詢今天明天的天氣預報氣溫與降雨機率",
+        "查一下即時股價匯率交通路況與最新消息",
     ],
 }
 
-# 信心門檻（用 top1 與 top2 的『相對差距』margin，而非絕對分數，較穩健）。
-# SECURITY 門檻刻意更嚴：誤判成掃毒（over-scan）是使用者最在意的痛點，
-# 寧可漏判（降級時退回一般對話）也不要誤觸發掃毒。
-_MARGIN_GENERAL = float(os.environ.get("SYNTRA_INTENT_MARGIN", "0.08"))
-_MARGIN_SECURITY = float(os.environ.get("SYNTRA_INTENT_MARGIN_SEC", "0.14"))
+# 任務認知能力維度錨點（供 ModelRouter 推論連續需求張量，取代關鍵字 NLU）
+COGNITIVE_DEMAND_ANCHORS: Dict[str, List[str]] = {
+    "vision": [
+        "看這張圖片螢幕截圖畫面裡有什麼元素與座標",
+        "分析照片圖表視覺介面設計與影片分鏡內容",
+        "inspect screenshot image visual layout and UI pixels",
+    ],
+    "coding": [
+        "撰寫修復重構程式碼類別函式解決例外報錯與單元測試",
+        "debug python typescript C++ traceback syntax algorithm implementation git",
+        "實作物件導向模組化系統程式與自動修復漏洞",
+    ],
+    "reasoning": [
+        "深度分析系統架構設計權衡比較多種方案優缺點並給出嚴謹證明與規劃",
+        "為什麼會發生這個根本原因請逐步推理審計複雜邏輯與策略評估",
+        "architectural tradeoff root cause analysis mathematical proof multi-step strategy",
+    ],
+    "fast": [
+        "嗨你好謝謝早安收到沒問題簡短回答一句話換算翻譯",
+        "quick greeting short factual answer simple acknowledgement",
+    ],
+    "general": [
+        "整理摘要說明撰寫文章日常問答協助處理一般事務與工具操作",
+        "general conversation summarization writing assistance workflow",
+    ],
+}
 
-# 原型向量快取（第一次用到才算，之後重用）：mean-centered 中心、全域平均、類別標籤
-_proto_cache = {"vecs": None, "mu": None, "labels": None}
+_MARGIN_GENERAL = float(os.environ.get("SYNTRA_INTENT_MARGIN", "0.055"))
+_MARGIN_SECURITY = float(os.environ.get("SYNTRA_INTENT_MARGIN_SEC", "0.13"))
+
+_intent_space = SemanticConceptSpace(INTENT_PROTOTYPES, temperature=0.08)
+_demand_space = SemanticConceptSpace(COGNITIVE_DEMAND_ANCHORS, temperature=0.10)
 
 
-def _embed_sync(texts):
-    """呼叫本地 Ollama /api/embed 取得一批文字的向量。
-    失敗（模型未安裝、服務未開、逾時）回傳 None，讓呼叫端安全降級。"""
+def _resolve_embed_model() -> str:
+    """動態取得目前生效的本機嵌入模型名稱（支援外部覆寫 OLLAMA_EMBED_MODEL）。"""
+    if _EXPLICIT_EMBED_MODEL:
+        return _EXPLICIT_EMBED_MODEL
+    if OLLAMA_EMBED_MODEL != "bge-m3":
+        return OLLAMA_EMBED_MODEL
+    return shared_neural_provider.resolve_model_name()
+
+
+def _embed_sync(texts: Sequence[str]) -> Optional[List[List[float]]]:
+    """相容介面：優先呼叫神經嵌入，不可用時自動由子詞元張量提供連續向量。"""
     if not texts:
         return None
-    try:
-        body = json.dumps({"model": OLLAMA_EMBED_MODEL, "input": list(texts),
-                           "keep_alive": _EMBED_KEEP_ALIVE}).encode("utf-8")
-        req = urllib.request.Request(
-            OLLAMA_EMBED_URL, data=body,
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=_EMBED_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        embs = data.get("embeddings")
-        if not embs or not isinstance(embs, list):
-            # 相容舊欄位
-            one = data.get("embedding")
-            embs = [one] if one else None
-        if not embs:
-            return None
+    embs = shared_neural_provider.embed_batch(texts, timeout=_EMBED_TIMEOUT)
+    if embs:
         return embs
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
-        return None
-    except Exception:
-        return None
+    return shared_tensor_provider.embed_batch(texts)
 
 
-def _ensure_prototypes():
-    """確保原型句向量已算好並快取。做兩件關鍵處理以提升中文短句辨別力：
-      1) mean-centering：減去所有原型句向量的全域平均（去掉共通成分，拉開區別度）。
-      2) 每類別取『mean-centered 後』原型句向量的平均為該類別中心。"""
-    if _proto_cache["vecs"] is not None:
-        return _proto_cache["vecs"] is not False
-    labels = []
-    flat = []
-    spans = []
-    for label, sents in INTENT_PROTOTYPES.items():
-        start = len(flat)
-        flat.extend(sents)
-        spans.append((label, start, len(flat)))
-    embs = _embed_sync(flat)
-    if not embs or len(embs) != len(flat) or not _HAVE_NUMPY:
-        _proto_cache["vecs"] = False     # 標記不可用，避免反覆重試
-        return False
-    arr = np.asarray(embs, dtype=np.float32)
-    mu = arr.mean(axis=0)                 # 全域平均（共通成分）
-    arr_mc = arr - mu
-    centroids = []
-    for label, s, e in spans:
-        centroids.append(arr_mc[s:e].mean(axis=0))
-        labels.append(label)
-    _proto_cache["vecs"] = np.vstack(centroids)
-    _proto_cache["mu"] = mu
-    _proto_cache["labels"] = labels
-    return True
+def classify_detailed_sync(prompt: str, prefer_neural: bool = True) -> SemanticMatchResult:
+    """回傳完整語意空間排序、機率分佈、邊際信心與實際使用的嵌入後端。"""
+    return _intent_space.query(prompt, prefer_neural=prefer_neural, neural_timeout=min(_EMBED_TIMEOUT, 3.5))
 
 
-def _rank(qvec):
-    """回傳依 cosine 相似度排序的 [(label, score), ...]（已做 mean-centering）。"""
-    q = np.asarray(qvec, dtype=np.float32) - _proto_cache["mu"]
-    q = q / (np.linalg.norm(q) + 1e-8)
-    C = _proto_cache["vecs"]
-    Cn = C / (np.linalg.norm(C, axis=1, keepdims=True) + 1e-8)
-    sims = Cn @ q
-    order = np.argsort(sims)[::-1]
-    labels = _proto_cache["labels"]
-    return [(labels[int(i)], float(sims[int(i)])) for i in order]
-
-
-def classify_sync(prompt):
-    """同步版語意分類。用 top1 與 top2 的相對差距(margin)當信心；
-    不足門檻 => 回 (None, margin)，交呼叫端走安全預設(一般對話)。
-    SECURITY 門檻更嚴，避免降級時誤觸發掃毒。"""
+def classify_sync(prompt: str) -> Tuple[Optional[str], float]:
+    """
+    同步語意分類：使用 Top-1 與 Top-2 的相對邊際差距 (Margin) 決定信心。
+    SECURITY 類別採高門檻防誤觸掃毒；信心不足安全回傳 (None, margin)。
+    """
     if not prompt or not prompt.strip():
         return None, 0.0
-    if not _HAVE_NUMPY:
+    res = classify_detailed_sync(prompt, prefer_neural=True)
+    if not res.top_label:
         return None, 0.0
-    if not _ensure_prototypes():
-        return None, 0.0
-    q = _embed_sync([prompt.strip()])
-    if not q:
-        return None, 0.0
-    ranked = _rank(q[0])
-    top_label, top_score = ranked[0]
-    second = ranked[1][1] if len(ranked) > 1 else 0.0
-    margin = top_score - second
-    need = _MARGIN_SECURITY if top_label == "SECURITY" else _MARGIN_GENERAL
-    if margin < need:
-        return None, margin
-    return top_label, margin
+    need = _MARGIN_SECURITY if res.top_label == "SECURITY" else _MARGIN_GENERAL
+    if res.margin < need:
+        return None, res.margin
+    return res.top_label, res.margin
 
 
-async def classify(prompt):
-    """非同步包裝：把阻塞的網路嵌入呼叫丟到執行緒，不卡事件迴圈。"""
+async def classify(prompt: str) -> Tuple[Optional[str], float]:
+    """非同步包裝：在背景執行緒計算嵌入與張量相似度，不阻塞事件迴圈。"""
     try:
         return await asyncio.to_thread(classify_sync, prompt)
     except Exception:
         return None, 0.0
 
 
-def available():
-    """嵌入來源是否可用（本地 Ollama 嵌入模型是否就緒）。"""
-    return _ensure_prototypes()
+def infer_cognitive_demand(text: str, prefer_neural: bool = False) -> Dict[str, float]:
+    """
+    毫秒級推論輸入訊息在 [vision, coding, reasoning, fast, general] 各認知維度的連續機率分佈。
+    預設使用 0.3ms 級子詞元張量空間（不阻塞任何 API 請求），若有快取神經向量亦可融合。
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return {"vision": 0.0, "coding": 0.0, "reasoning": 0.0, "fast": 1.0, "general": 0.0}
+    res = _demand_space.query(clean, prefer_neural=prefer_neural, neural_timeout=1.2)
+    probs = dict(res.probabilities)
+    for k in COGNITIVE_DEMAND_ANCHORS:
+        probs.setdefault(k, 0.0)
+    return probs
+
+
+def available() -> bool:
+    """雙層語意引擎（神經嵌入 + 子詞元張量備援）在任何環境下皆恆常可用。"""
+    return bool(HAVE_NUMPY or shared_tensor_provider is not None)

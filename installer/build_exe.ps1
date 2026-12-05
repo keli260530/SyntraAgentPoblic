@@ -9,7 +9,7 @@ if (-not (Test-Path $csc)) { throw '找不到 .NET Framework 4 的 csc.exe' }
 
 $src = Join-Path $PSScriptRoot 'launcher\SyntraSetup.cs'
 $out = Join-Path $root 'Syntra_Setup.exe'
-$icon = Join-Path $root 'assets\gemini_icon.ico'
+$icon = Join-Path $root 'assets\syntra_icon.ico'
 $cscArgs = @('/nologo', '/target:exe', '/optimize+', '/codepage:65001', "/out:$out")
 if (Test-Path $icon) { $cscArgs += "/win32icon:$icon" }
 $cscArgs += $src

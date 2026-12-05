@@ -75,37 +75,41 @@ def _draw_brand_qimage(brand: str, size: int = 32, phase: float = 0.0) -> Option
     r = size * 0.42 * pulse
 
     if brand == "local_syntra":
-        # Syntra 專屬設計：深空青藍六角晶片（靜穩外框） + 內部旋轉四芒星樞核心
-        hex_path = QPainterPath()
-        hr = size * 0.42
-        for i in range(6):
-            ang = math.radians(60 * i - 30)
-            pt = QPointF(cx + hr * math.cos(ang), cy + hr * math.sin(ang))
-            hex_path.moveTo(pt) if i == 0 else hex_path.lineTo(pt)
-        hex_path.closeSubpath()
+        # Syntra 原創造型：深空圓角樞紐底板 + 旋轉三相軌道環與三顆衛星節點（完全不含四角星）
+        pad = size * 0.08
+        bg_rect = QRectF(pad, pad, size - 2 * pad, size - 2 * pad)
         grad = QLinearGradient(0, 0, size, size)
-        grad.setColorAt(0.0, QColor("#0f172a"))
-        grad.setColorAt(1.0, QColor("#0c4a6e"))
+        grad.setColorAt(0.0, QColor("#0b1222"))
+        grad.setColorAt(1.0, QColor("#0f2942"))
         p.setBrush(grad)
-        p.setPen(QPen(QColor("#22d3ee"), max(1.6, size * 0.06)))
-        p.drawPath(hex_path)
-        # 內部青藍四芒星隨 phase 平滑旋轉發光
+        p.setPen(QPen(QColor("#06b6d4"), max(1.4, size * 0.055)))
+        p.drawRoundedRect(bg_rect, size * 0.24, size * 0.24)
+
+        # 內部旋轉雙弧軌道 + 三相節點（120° 等距）
         p.save()
         p.translate(cx, cy)
         p.rotate(rot_deg)
-        star = QPainterPath()
-        ro, ri = r * 0.64, r * 0.22
-        for i in range(8):
-            ang = math.radians(45 * i - 90)
-            rad = ro if i % 2 == 0 else ri
-            pt = QPointF(rad * math.cos(ang), rad * math.sin(ang))
-            star.moveTo(pt) if i == 0 else star.lineTo(pt)
-        star.closeSubpath()
+        orbit_r = r * 0.68
+        orbit_rect = QRectF(-orbit_r, -orbit_r, orbit_r * 2.0, orbit_r * 2.0)
+        arc_w = max(1.5, size * 0.065)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor("#22d3ee"), arc_w, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(orbit_rect, 25 * 16, 120 * 16)
+        p.setPen(QPen(QColor("#34d399"), arc_w, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(orbit_rect, 205 * 16, 120 * 16)
+
+        # 三顆衛星節點
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#38bdf8"))
-        p.drawPath(star)
-        p.setBrush(QColor("#f0f9ff"))
-        p.drawEllipse(QPointF(0, 0), r * 0.14, r * 0.14)
+        node_colors = (QColor("#f0f9ff"), QColor("#22d3ee"), QColor("#34d399"))
+        node_r = max(1.6, r * 0.17)
+        for i in range(3):
+            ang = math.radians(120 * i - 90)
+            p.setBrush(node_colors[i])
+            p.drawEllipse(QPointF(orbit_r * math.cos(ang), orbit_r * math.sin(ang)), node_r, node_r)
+
+        # 中央脈衝核心點
+        p.setBrush(QColor("#e0f2fe"))
+        p.drawEllipse(QPointF(0, 0), r * 0.20, r * 0.20)
         p.restore()
 
     elif brand == "gemini":
@@ -210,20 +214,20 @@ def _draw_brand_qimage(brand: str, size: int = 32, phase: float = 0.0) -> Option
         p.drawEllipse(QPointF(cx + r * 0.36, cy), r * 0.45, r * 0.45)
 
     else:
+        # 預設品牌圖示：簡約旋轉軌道雙弧 + 核心點（避免與 Gemini 四芒星雷同）
         p.save()
         p.translate(cx, cy)
         p.rotate(rot_deg * 0.5)
-        star = QPainterPath()
-        ro, ri = r * 0.9, r * 0.32
-        for i in range(8):
-            ang = math.radians(45 * i - 90)
-            rad = ro if i % 2 == 0 else ri
-            pt = QPointF(rad * math.cos(ang), rad * math.sin(ang))
-            star.moveTo(pt) if i == 0 else star.lineTo(pt)
-        star.closeSubpath()
+        orbit_r = r * 0.72
+        orbit_rect = QRectF(-orbit_r, -orbit_r, orbit_r * 2.0, orbit_r * 2.0)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor("#38bdf8"), max(1.8, size * 0.075), Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(orbit_rect, 20 * 16, 130 * 16)
+        p.setPen(QPen(QColor("#34d399"), max(1.8, size * 0.075), Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(orbit_rect, 200 * 16, 130 * 16)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#60a5fa"))
-        p.drawPath(star)
+        p.setBrush(QColor("#e0f2fe"))
+        p.drawEllipse(QPointF(0, 0), r * 0.24, r * 0.24)
         p.restore()
 
     p.end()

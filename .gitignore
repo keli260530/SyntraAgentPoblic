@@ -7,10 +7,8 @@
 # 注意：要排除整個資料夾又想保留裡面的 .gitkeep，必須寫成「資料夾/*」，
 #       寫成「資料夾/」時 git 不會再看裡面，後面的 ! 例外規則會失效。
 
-# ---------- 使用者個資與對話紀錄（嚴禁上傳） ----------
-# user_profile/：對話紀錄 chat_history、個人檔案、情境模式、工作區設定
-user_profile/*
-!user_profile/.gitkeep
+# ---------- 使用者個資與對話紀錄（已全面隔離至外部目錄，嚴禁存在或提交於主程式目錄） ----------
+user_profile/
 **/chat_history/
 **/conversations/
 *.chat.json
@@ -24,13 +22,21 @@ data/*
 # 若需要提交範例設定，請放成 *.example.json
 !data/*.example.json
 
-# ---------- MCP 與 AI 工具的個人設定 ----------
+# ---------- MCP、Claude Mod 與 AI 工具的個人設定（雙庫皆不上） ----------
 .mcp.json
 mcp.json
+mcp_config.json
 **/mcp_servers.json
+mcp_services/
+mcp-servers/
 claude_desktop_config.json
 .claude/
+.claude-plugin/
+CLAUDE.md
 CLAUDE.local.md
+claude_mods/
+claude-mods/
+*claude*mod*
 .cursor/
 .codex/
 .gemini/
@@ -38,17 +44,23 @@ CLAUDE.local.md
 .continue/
 .aider*
 
-# ---------- Skill ----------
-# 開發用的 AI 編碼助理 skill（個人工作流程，不屬於產品）
+# ---------- Skill（雙庫皆不上） ----------
+# 開發與本機使用的所有 AI skill 僅留本機，嚴禁上推或封裝
 .agents/
+.agent/
+_agents/
+_agent/
 skills/
+**/SKILL.md
+*.skill
 
-# ---------- 機密 ----------
+# ---------- 機密（API Key / 私鑰嚴禁；唯獨公鑰 *.pub 允許） ----------
 .env
 .env.*
 !.env.example
 *.key
 *.pem
+!*.pub
 *.pfx
 *.p12
 credentials.json
@@ -80,19 +92,27 @@ training_args.bin
 # ---------- 螢幕截圖與錄影（可能拍到個資） ----------
 screenshots/
 recordings/
+
+# ---------- 練習題測驗的原始輸出（含本機路徑與測驗紀錄；彙整報告放 reports/*.md） ----------
+reports/bench/
 *.mp4
 *.webm
 
 # ---------- 本機殘留檔 ----------
 /start
 
-# ---------- 日誌與測試產物 ----------
+# ---------- 日誌與臨時測試產物（測試檔用完必須刪除） ----------
 *.log
 *.jsonl
 *.bak*
 guardian/logs/
 @AutomationLog.txt
 test_anti_tamper.txt
+smoke_test.py
+debug_screen.png
+tmp_*
+temp_*
+scratch_*
 
 # ---------- 資料庫 / 快取 ----------
 *.db
@@ -145,10 +165,8 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
-# ---------- 可執行檔（避免誤傳樣本） ----------
+# ---------- 可執行檔（避免誤傳樣本與夾帶舊版資料之安裝檔，安裝包僅發佈至 GitHub Releases） ----------
 *.exe
-!Syntra_Setup.exe
-!website/Syntra_Setup.exe
 *.dll
 
 # ---------- 安裝程式狀態（installer 產生的本機紀錄） ----------

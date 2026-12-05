@@ -50,11 +50,18 @@ class Runtime:
         from core.settings_manager import SettingsManager
         from core.web_auditor import WebAuditor
 
+        from core.user_data_vault import bootstrap_user_isolation
+        bootstrap_user_isolation()
         self.settings_manager = SettingsManager()
         self.api_manager = ApiManager()
         self.context_guard = ContextGuard(self.settings_manager)
         self.security_guard = SecurityGuard(self.settings_manager, api_manager=self.api_manager)
         self.api_manager.set_security_guard(self.security_guard)
+        # 和桌面版一致：沿用使用者在介面存的執行模式（否則一律是 default，連唯讀工具都要等批准）
+        try:
+            self.security_guard.set_execution_mode(self.settings_manager.get("execution_mode", "default") or "default")
+        except Exception:  # noqa: BLE001
+            pass
         self.desktop_controller = DesktopController(self.context_guard, self.security_guard)
         self.web_auditor = WebAuditor(self.settings_manager, self.security_guard)
         self.agent_brain = AgentBrain(
@@ -84,6 +91,12 @@ class Runtime:
                 self.discord_bridge.start()
             except Exception as e:  # noqa: BLE001
                 log(f"（Discord 通知未啟用：{e}）")
+            try:  # Telegram 雙向遠端：和 Discord 同一個開關（--discord）一起啟動，設定沒開就待命
+                from core.telegram_bot import TelegramBridge
+                self.telegram_bridge = TelegramBridge(self.settings_manager, self.security_guard, self.agent_brain)
+                self.loop.call_soon_threadsafe(self.telegram_bridge.start)
+            except Exception as e:  # noqa: BLE001
+                log(f"（Telegram 未啟用：{e}）")
 
         self.host = AgentHost(self.agent_brain, self.loop, security_guard=self.security_guard,
                               desktop_controller=self.desktop_controller, model_id=model_id,
@@ -280,7 +293,8 @@ def print_remote_info(server):
 
 def start_remote(rt, host=None, port=None):
     from core.remote_control import DirectInvoker, RemoteControlServer
-    server = RemoteControlServer(rt.host, BASE_DIR / "data", invoker=DirectInvoker(), host=host, port=port)
+    from core import runtime_paths as _rt_paths  # 遠端配對資料屬於使用者資料
+    server = RemoteControlServer(rt.host, _rt_paths.writable_data_dir(), invoker=DirectInvoker(), host=host, port=port)
     if not server.start():
         log(f"❌ 遙控 API 未啟動：{server.error}")
         return None

@@ -18,6 +18,7 @@ from typing import Optional, Dict, Any
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QFont, QIcon
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QDialog,
     QVBoxLayout,
     QHBoxLayout,
@@ -246,6 +247,9 @@ class DlcManagerDialog(QDialog):
         shield_dir = Path(__file__).resolve().parent.parent / "dlc" / "official_security_shield"
         installed = shield_dir.exists()
         licensed, reason = has_valid_dlc_license(self.settings_manager, "syntra.dlc.security_shield")
+        shield_entry = addon_module_manager._load_state().get("enabled", {}).get("official_security_shield")
+        shield_pref_on = bool(shield_entry.get("enabled", True)) if isinstance(shield_entry, dict) else True
+        effective_enabled = bool(installed and licensed and shield_pref_on)
 
         card = QFrame()
         card.setStyleSheet("""
@@ -265,8 +269,10 @@ class DlcManagerDialog(QDialog):
         title = QLabel("<b style='font-size:14px; color:#38bdf8;'>🛡️ 官方資安盾 (Security Shield DLC)</b>")
         r1.addWidget(title)
 
-        if installed and licensed:
+        if effective_enabled:
             badge = QLabel("<span style='background:#064e3b; color:#34d399; padding:3px 8px; border-radius:4px; font-weight:700;'>🟢 已啟用</span>")
+        elif installed and licensed:
+            badge = QLabel("<span style='background:#374151; color:#cbd5e1; padding:3px 8px; border-radius:4px; font-weight:700;'>⚪ 已停用（已授權）</span>")
         elif installed:
             badge = QLabel("<span style='background:#78350f; color:#fde047; padding:3px 8px; border-radius:4px; font-weight:700;'>🟡 未授權</span>")
         else:
@@ -275,7 +281,13 @@ class DlcManagerDialog(QDialog):
         r1.addWidget(badge)
         r1.addStretch()
 
-        if installed and not licensed:
+        if installed and licensed:
+            btn_toggle_shield = QPushButton("停用模組" if effective_enabled else "啟用模組")
+            if not effective_enabled:
+                btn_toggle_shield.setObjectName("successBtn")
+            btn_toggle_shield.clicked.connect(lambda _, en=(not effective_enabled): self._on_toggle_shield(en))
+            r1.addWidget(btn_toggle_shield)
+        elif installed and not licensed:
             btn_redeem = QPushButton("🔑 貼上授權解鎖")
             btn_redeem.setObjectName("primaryBtn")
             btn_redeem.clicked.connect(self._on_redeem_token)
@@ -309,14 +321,112 @@ class DlcManagerDialog(QDialog):
         desc.setWordWrap(True)
         lay.addWidget(desc)
 
+        self._render_subfeatures_panel(
+            lay,
+            "official_security_shield",
+            effective_enabled,
+            locked_hint=(
+                "🔒 尚未解鎖授權：請先點擊右上角「🔑 貼上授權解鎖」，通過驗證後才會展開獨立子功能開關。"
+                if (installed and not licensed)
+                else ("🔒 尚未安裝套件。" if not installed else "⚪ 模組目前已停用：點擊「啟用模組」後即可單獨控制旗下子功能。")
+            ),
+        )
+
         self.card_layout.addWidget(card)
+
+    def _on_toggle_shield(self, enable: bool):
+        res = addon_module_manager.set_official_shield_enabled(enable, settings_manager=self.settings_manager)
+        if not res.get("ok"):
+            QMessageBox.warning(self, "操作失敗", res.get("error", "未知錯誤"))
+        self.refresh_list()
+        self.sig_dlc_changed.emit()
+
+    def _render_subfeatures_panel(
+        self,
+        parent_layout: QVBoxLayout,
+        mod_id: str,
+        is_enabled: bool,
+        locked_hint: str = "",
+    ):
+        """僅在母模組已解鎖且啟用時展開獨立子功能勾選清單；未解鎖或已停用時絕不列出子功能清單，避免誤導。"""
+        raw_cfg = self.settings_manager.get_raw() if self.settings_manager else {}
+        subfeatures = addon_module_manager.get_module_subfeatures(mod_id, settings_raw=raw_cfg)
+        if not subfeatures:
+            return
+
+        if not is_enabled:
+            msg = locked_hint or f"⚪ 模組目前未啟用（啟用後即可展開並獨立控制旗下 {len(subfeatures)} 項子功能）"
+            lbl_locked = QLabel(f"<span style='color:#64748b; font-size:11.5px;'>{msg}</span>")
+            lbl_locked.setTextFormat(Qt.RichText)
+            lbl_locked.setWordWrap(True)
+            parent_layout.addWidget(lbl_locked)
+            return
+
+        sub_box = QFrame()
+        sub_box.setStyleSheet(
+            "QFrame { background: #0b1220; border: 1px solid #1e293b; border-radius: 6px; padding: 8px; }"
+        )
+        sub_lay = QVBoxLayout(sub_box)
+        sub_lay.setContentsMargins(6, 6, 6, 6)
+        sub_lay.setSpacing(4)
+
+        hdr_row = QHBoxLayout()
+        hdr = QLabel("<span style='color:#93c5fd; font-size:11.5px; font-weight:700;'>⚙️ 獨立子功能開關</span>")
+        hdr.setTextFormat(Qt.RichText)
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch()
+
+        checkboxes = []
+        btn_all_on = QPushButton("全開")
+        btn_all_on.setFixedHeight(22)
+        btn_all_on.setToolTip("一次開啟此模組所有子功能")
+        btn_all_off = QPushButton("全關")
+        btn_all_off.setFixedHeight(22)
+        btn_all_off.setToolTip("一次關閉此模組所有子功能")
+        btn_all_on.clicked.connect(lambda: [cb.setChecked(True) for cb in checkboxes])
+        btn_all_off.clicked.connect(lambda: [cb.setChecked(False) for cb in checkboxes])
+        hdr_row.addWidget(btn_all_on)
+        hdr_row.addWidget(btn_all_off)
+        sub_lay.addLayout(hdr_row)
+
+        for sf in subfeatures:
+            cb = QCheckBox(sf.get("label") or sf["key"])
+            cb.setChecked(bool(sf.get("enabled", True)))
+            if sf.get("description"):
+                cb.setToolTip(str(sf["description"]))
+            cb.setStyleSheet("QCheckBox { color: #e2e8f0; font-size: 12px; }")
+
+            def _on_sub_toggled(checked, m=mod_id, item=sf):
+                addon_module_manager.set_subfeature_enabled(m, item["key"], bool(checked))
+                if m in ("guardian", "guardian-antimalware", "official_security_shield"):
+                    for other in ("guardian", "guardian-antimalware", "official_security_shield"):
+                        if other != m:
+                            addon_module_manager.set_subfeature_enabled(other, item["key"], bool(checked))
+                    if self.settings_manager and item.get("parent") and item.get("child"):
+                        try:
+                            cur = self.settings_manager.get_raw()
+                            sm_cfg = cur.setdefault("security_modules", {})
+                            sm_cfg.setdefault(item["parent"], {})[item["child"]] = bool(checked)
+                            perms = cur.setdefault("permissions", {})
+                            feats = perms.setdefault("features", {})
+                            feats[f"{item['parent']}.{item['child']}"] = bool(checked)
+                            self.settings_manager.save()
+                        except Exception:
+                            pass
+                self.sig_dlc_changed.emit()
+
+            cb.toggled.connect(_on_sub_toggled)
+            checkboxes.append(cb)
+            sub_lay.addWidget(cb)
+
+        parent_layout.addWidget(sub_box)
 
     def _render_addon_card(self, addon: Dict[str, Any]):
         """渲染標準 Addon 模組卡片"""
         mod_id = addon.get("id", "")
         name = addon.get("name", mod_id)
         ver = addon.get("version", "1.0.0")
-        desc_text = addon.get("description", "（無描述）")
+        desc_text = addon.get("description") or addon.get("summary") or addon.get("scope_statement") or "（無描述）"
         is_enabled = addon_module_manager.is_enabled(mod_id)
 
         card = QFrame()
@@ -372,6 +482,9 @@ class DlcManagerDialog(QDialog):
             lbl_tools = QLabel(f"<span style='color:#60a5fa; font-size:11px;'>提供工具：</span> <code>{', '.join(tool_names)}</code>")
             lbl_tools.setStyleSheet("font-size:11px; color:#cbd5e1;")
             lay.addWidget(lbl_tools)
+
+        # 子功能獨立開關區塊（共用面板，含全開／全關與逐項即時控制）
+        self._render_subfeatures_panel(lay, mod_id, is_enabled)
 
         self.card_layout.addWidget(card)
 
@@ -503,7 +616,8 @@ class DlcManagerDialog(QDialog):
         self._process_import_file(Path(path))
 
     def _on_scan_downloads(self):
-        dl_dir = Path.home() / "Downloads"
+        from core import runtime_paths as _rp
+        dl_dir = _rp.downloads_dir()
         if not dl_dir.exists():
             QMessageBox.information(self, "掃描完成", "找不到使用者的「下載」資料夾。")
             return

@@ -127,8 +127,9 @@ def make_llm_summarizer(brain, model_full_id: Optional[str] = None) -> Summarize
         res = await brain.call_llm(
             messages=[
                 {"role": "system", "content": "你是對話摘要器。請用繁體中文，把下面的對話整理成重點摘要："
-                                              "使用者的目標與偏好、已完成的事、做過的決定、重要的檔案路徑與數字、尚未完成的事。"
-                                              "只輸出摘要本身，不超過 800 字。"},
+                                              "使用者的目標與偏好、已完成的事、做過的決定、重要的數字、尚未完成的事。"
+                                              "凡是建立或修改過的檔案，一定要保留完整路徑、改了什麼、使用者對它的意見或評價"
+                                              "（之後使用者很可能會接著要求修改同一份檔案）。只輸出摘要本身，不超過 800 字。"},
                 {"role": "user", "content": text[:40_000]},
             ],
             model_full_id=model_full_id,

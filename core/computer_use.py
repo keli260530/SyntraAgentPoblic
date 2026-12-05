@@ -19,6 +19,9 @@ import json
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+# 逐頁閱讀只允許捲動類按鍵，不會改到任何內容
+PAGE_KEYS = {"pagedown", "down", "right", "space"}
+
 TOOL_SPECS: List[Dict[str, Any]] = [
     {"name": "computer_key",
      "description": "像使用者一樣按鍵盤按鍵或快捷鍵。例如 enter、esc、tab、backspace、ctrl+l、ctrl+c、alt+tab、win+r、win+d。"
@@ -35,11 +38,33 @@ TOOL_SPECS: List[Dict[str, Any]] = [
          "amount": {"type": "integer", "description": "滾動格數，預設 3，最多 15"}},
          "required": ["x", "y", "direction"]}},
     {"name": "computer_drag",
-     "description": "從 (from_x, from_y) 按住滑鼠左鍵拖曳到 (to_x, to_y) 再放開。",
+     "description": "從 (from_x, from_y) 按住滑鼠左鍵拖曳到 (to_x, to_y) 再放開。"
+                    "畫圖形／線條、框選範圍、移動物件、調整大小、拖檔案、拉捲軸都要用這個；"
+                    "click_screen 只會在一個點按一下，不會拖曳。"
+                    "要在某個區域裡拖（例如在畫布上畫圖）時，建議帶 element_id（inspect_accessibility_tree 給的那塊區域的 #ID）："
+                    "這時 from/to 改成該區域「畫面上看得到的範圍」裡的百分比（0～100，左上角是 0,0），"
+                    "省略座標就從 30% 拖到 70%（正中央），不必自己猜螢幕座標。",
      "parameters": {"type": "object", "properties": {
-         "from_x": {"type": "integer"}, "from_y": {"type": "integer"},
-         "to_x": {"type": "integer"}, "to_y": {"type": "integer"}},
-         "required": ["from_x", "from_y", "to_x", "to_y"]}},
+         "from_x": {"type": "number"}, "from_y": {"type": "number"},
+         "to_x": {"type": "number"}, "to_y": {"type": "number"},
+         "element_id": {"type": "string", "description": "要在哪個區域裡拖，例如 #12；有填時 from/to 是該區域內的百分比"}},
+         "required": []}},
+    {"name": "computer_read_pages",
+     "description": "像使用者一樣從頭往下看完一份文件或長網頁：每次往下移一個畫面（預設按 pagedown）就讀一次畫面上的文字"
+                    "（優先讀無障礙文字，讀不到就用 OCR），前後畫面重疊的文字會自動去掉重複，直到畫面不再變化（到底了）或達到上限，"
+                    "再把全部讀到的文字整理回來。不管內容是一頁一頁分開，還是連續捲動、頁與頁之間只有間隔，都一樣能讀。"
+                    "適合 PDF／簡報預覽、文件檢視器、長網頁；可以順便給關鍵字，會標出每個關鍵字在第幾個畫面出現、附近寫什麼。"
+                    "只會按捲動類按鍵，不會點擊或輸入。開始前請先確定該視窗正顯示要讀的文件（例如已點開 PDF 預覽）。"
+                    "如果回報畫面沒有變化，可能是鍵盤焦點不在文件上：先 click_screen 點一下文件內容的空白處再試。",
+     "parameters": {"type": "object", "properties": {
+         "hwnd": {"type": "integer", "description": "要讀的視窗代碼（list_windows 取得）"},
+         "keywords": {"type": "array", "items": {"type": "string"},
+                      "description": "要找的關鍵字（可省略）；建議同時放中英文說法"},
+         "next_key": {"type": "string", "enum": sorted(PAGE_KEYS),
+                      "description": "往下移一個畫面用的鍵，預設 pagedown"},
+         "from_start": {"type": "boolean", "description": "先回到最前面再開始讀，預設 true"},
+         "max_pages": {"type": "integer", "description": "最多往下移幾次，預設 150，上限 400"}},
+         "required": ["hwnd"]}},
     {"name": "computer_wait",
      "description": "等待幾秒讓程式或網頁載入完成（最多 10 秒），之後通常要再截圖確認。",
      "parameters": {"type": "object", "properties": {
@@ -47,6 +72,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
 ]
 TOOL_NAMES = {t["name"] for t in TOOL_SPECS}
 READ_ONLY = {"computer_wait"}
+READ_PAGES_TOOL = "computer_read_pages"
 
 PROMPT_GUIDE = """### 模仿使用者操作電腦（computer use）
 當使用者要你「操作電腦 / 操控 / 像人一樣用滑鼠鍵盤」時，先看下方「🧰 軟體操作知識庫」或呼叫 `app_howto`：
@@ -55,7 +81,7 @@ PROMPT_GUIDE = """### 模仿使用者操作電腦（computer use）
 1. 先看：有結構的視窗優先用 `list_windows` + `inspect_accessibility_tree`；看不懂或是自繪畫面時用 `capture_desktop_screen`（附座標格線）。
 2. 再動：`ui_invoke` / `ui_type`（無障礙）或 `click_screen`、`type_text`、`computer_key`、`computer_scroll`、`computer_drag`。座標用截圖格線上的數字。
 3. 確認：每個動作後重新截圖或讀結構樹，確認畫面真的變了再做下一步；沒反應就換方法，不要重複同一個動作超過 2 次。
-4. 要開啟軟體時一律用 `launch_application`（系統會先請使用者核准），不要用 win+r、開始選單或 shell 繞過核准。
+4. 要開啟軟體時一律用 `launch_application`（只能開設定裡已授權的程式），不要用 win+r、開始選單或 shell 繞過。
 5. 如果使用者只說要「測試操控」、沒有指定目標：做一個無害示範——用 `launch_application` 開啟記事本（notepad），點進編輯區，輸入一行「Syntra 操控測試成功」，截圖確認，最後回報每一步做了什麼（不要存檔、不要關閉別的視窗）。
 6. 絕不自己付款、下單、刪除檔案或送出表單；遇到這類按鈕先停下來問使用者。
 """
@@ -99,7 +125,7 @@ def parse_keys(spec: str) -> List[List[str]]:
         if frozenset(keys) in _BLOCKED:
             raise ValueError(f"為了安全，不允許按 {chord}（會鎖定電腦或叫出安全畫面）")
         if frozenset(keys) in _LAUNCHERS:
-            raise ValueError(f"不允許用 {chord} 開啟程式；要開軟體請呼叫 launch_application（會先請使用者核准）")
+            raise ValueError(f"不允許用 {chord} 開啟程式；要開軟體請呼叫 launch_application（只能開設定裡已授權的程式）")
         chords.append(keys)
     if not chords:
         raise ValueError("沒有指定要按的鍵")
@@ -202,24 +228,328 @@ def _press_chords(chords: List[List[str]], repeat: int = 1, stop=lambda: False) 
 
 # ---------------------------------------------------------------- 座標
 def input_scale() -> Tuple[float, float]:
-    """截圖是實體像素；若行程不是 DPI aware，滑鼠用的是邏輯像素，要換算。Qt 程式內通常為 1.0。"""
+    """截圖是實體像素；透過零截圖快取式 DisplayEnvironmentAdapter 取得輸入座標換算比例。"""
     try:
-        from PIL import ImageGrab
-        u = ctypes.windll.user32
-        lw, lh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
-        pw, ph = ImageGrab.grab().size
-        if lw and lh and pw and ph:
-            return lw / pw, lh / ph
+        from core.execution_engine import display_adapter
+        return display_adapter.get_input_scale()
     except Exception:
-        pass
-    return 1.0, 1.0
+        return 1.0, 1.0
 
 
 def _scaled(x: int, y: int, scale: Tuple[float, float]) -> Tuple[int, int]:
-    return int(round(x * scale[0])), int(round(y * scale[1]))
+    try:
+        from core.execution_engine import display_adapter
+        bounds = display_adapter.get_virtual_bounds()
+        return bounds.clamp(int(round(x * scale[0])), int(round(y * scale[1])))
+    except Exception:
+        return int(round(x * scale[0])), int(round(y * scale[1]))
+
+
+def _grab_gray(box):
+    """擷取螢幕上一塊區域（灰階）；失敗回傳 None。"""
+    try:
+        from PIL import ImageGrab
+        l, t, r, b = (int(v) for v in box)
+        if r - l < 4 or b - t < 4:
+            return None
+        return ImageGrab.grab(bbox=(l, t, r, b), all_screens=True).convert("L")
+    except Exception:
+        return None
+
+
+def _intersect(a, b):
+    if not a or not b:
+        return a or b
+    r = (max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3]))
+    return r if r[2] - r[0] > 4 and r[3] - r[1] > 4 else None
+
+
+def _element_visible_rect(desk, element_id: str):
+    """元件在螢幕上「看得到」的範圍：元件本身 ∩ 它所在的視窗 ∩ 螢幕（畫布可能比視窗還大）。"""
+    try:
+        from core.accessibility_engine import accessibility_engine
+        eng = getattr(desk, "accessibility", None) or accessibility_engine
+        node = eng._find_node_by_id_or_name(element_id)
+        if node is None:
+            return None
+        rect = tuple(node.rect) if node.rect else None
+        try:   # 視窗可能移動過：盡量讀最新的位置
+            with eng.com_initialized():
+                r = node.raw_control.BoundingRectangle
+                live = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                if live[2] > live[0] and live[3] > live[1]:
+                    rect = live
+        except Exception:
+            pass
+        if node.hwnd:
+            try:
+                import win32gui
+                rect = _intersect(rect, tuple(win32gui.GetWindowRect(node.hwnd)))
+            except Exception:
+                pass
+        try:
+            from core.execution_engine import display_adapter
+            b = display_adapter.get_virtual_bounds()
+            rect = _intersect(rect, (b.left, b.top, b.right, b.bottom))
+        except Exception:
+            pass
+        return rect
+    except Exception:
+        return None
+
+
+_DRAG_ALIASES = {
+    "from_x": ("start_x", "x1", "from_X", "startX", "fromX"),
+    "from_y": ("start_y", "y1", "from_Y", "startY", "fromY"),
+    "to_x": ("end_x", "x2", "to_X", "endX", "toX"),
+    "to_y": ("end_y", "y2", "to_Y", "endY", "toY"),
+}
+
+
+def normalize_drag_args(args: Dict[str, Any]) -> Dict[str, Any]:
+    """模型常把起點／終點寫成 start_x、end_x、x1、x2 等別名：換回正式名稱（正式名稱有給就不覆蓋）。"""
+    out = dict(args or {})
+    for key, aliases in _DRAG_ALIASES.items():
+        if out.get(key) is None:
+            for a in aliases:
+                if out.get(a) is not None:
+                    out[key] = out[a]
+                    break
+    for k in ("from", "start", "to", "end"):   # {"from": [x, y]} 這種寫法
+        v = out.get(k)
+        if isinstance(v, (list, tuple)) and len(v) == 2:
+            base = "from" if k in ("from", "start") else "to"
+            out.setdefault(f"{base}_x", v[0])
+            out.setdefault(f"{base}_y", v[1])
+    return out
+
+
+def drag_points_in_area(area, args: Dict[str, Any]):
+    """把 0～100 的百分比換成 area 裡的螢幕座標；省略就從 30% 拖到 70%。超出範圍的百分比會夾回 2～98。"""
+    l, t, r, b = area
+
+    def pct(key, default):
+        v = args.get(key)
+        try:
+            v = float(default if v is None else v)
+        except (TypeError, ValueError):
+            v = float(default)
+        return max(2.0, min(98.0, v)) / 100.0
+
+    def at(px, py):
+        return int(round(l + (r - l) * px)), int(round(t + (b - t) * py))
+
+    return at(pct("from_x", 30), pct("from_y", 30)), at(pct("to_x", 70), pct("to_y", 70))
+
+
+def _inside(pt, rect) -> bool:
+    return bool(rect) and rect[0] <= pt[0] <= rect[2] and rect[1] <= pt[1] <= rect[3]
+
+
+def drag_span_warning(start_pt, end_pt, start_hit: Dict[str, Any], end_hit: Dict[str, Any]) -> str:
+    """起點和終點落在不同元件、而且其中一點在另一個元件範圍外 → 回傳提醒（畫圖、框選時圖形會被裁切或沒效果）。"""
+    s_rect, e_rect = start_hit.get("rect"), end_hit.get("rect")
+    if (start_hit.get("label"), s_rect) == (end_hit.get("label"), e_rect):
+        return ""
+    if s_rect and e_rect and _inside(start_pt, e_rect) and _inside(end_pt, s_rect):
+        return ""
+    for pt, rect, hit, who in ((start_pt, e_rect, end_hit, "起點"), (end_pt, s_rect, start_hit, "終點")):
+        if rect and not _inside(pt, rect):
+            return (f"{who} ({pt[0]}, {pt[1]}) 不在另一端所在的「{hit.get('label') or '元件'}」範圍 "
+                    f"{tuple(rect)}（左, 上, 右, 下）裡：起點命中「{start_hit.get('label') or '未知'}」，"
+                    f"終點命中「{end_hit.get('label') or '未知'}」。如果是要在同一個區域裡畫圖、框選或調整，"
+                    "超出的部分會被裁切或沒有作用；已經產生不完整的結果就先復原，再重做。"
+                    "最簡單的做法：computer_drag 帶 element_id（那塊區域的 #ID），座標用區域內的百分比，系統會自動算好")
+    return ""
+
+
+def _changed_ratio(before, after, threshold: int = 28) -> float:
+    """兩張同區域截圖有多少比例的像素明顯改變；無法比較回傳 -1。"""
+    try:
+        import numpy as np
+        if before is None or after is None or before.size != after.size:
+            return -1.0
+        a = np.asarray(before, dtype=np.int16)
+        b = np.asarray(after, dtype=np.int16)
+        return float((np.abs(a - b) > threshold).mean())
+    except Exception:
+        return -1.0
 
 
 # ---------------------------------------------------------------- 給 agent 迴圈用
+
+# ---------------------------------------------------------------- 逐頁閱讀
+def _doc_controls(hwnd: int, max_nodes: int = 4000) -> list:
+    """找出視窗裡看得到的文件區（Document 且有 TextPattern）。"""
+    import uiautomation as auto
+    root = auto.ControlFromHandle(hwnd)
+    out, stack, n = [], [root], 0
+    while stack and n < max_nodes:
+        c = stack.pop()
+        n += 1
+        try:
+            if c.ControlTypeName == "DocumentControl":
+                r = c.BoundingRectangle
+                if r.width() > 0 and r.height() > 0 and c.GetPattern(auto.PatternId.TextPattern):
+                    out.append(c)
+            stack.extend(c.GetChildren())
+        except Exception:
+            continue
+    return out
+
+
+def _read_docs(docs: list) -> str:
+    import uiautomation as auto
+    parts = []
+    for d in docs:
+        try:
+            p = d.GetPattern(auto.PatternId.TextPattern)
+            t = p.DocumentRange.GetText(-1) if p else ""
+            if t:
+                parts.append(t)
+        except Exception:
+            continue
+    return "\n".join(parts)
+
+
+def merge_new_lines(seen: set, text: str) -> List[str]:
+    """回傳這次才第一次出現的行（前後畫面重疊的部分不重複記）。"""
+    new = []
+    for line in (text or "").splitlines():
+        line = line.replace("\ufffc", "").strip()
+        if len(line) < 2 or line in seen:
+            continue
+        seen.add(line)
+        new.append(line)
+    return new
+
+
+def keyword_hits(pages: List[Tuple[int, List[str]]], keywords: List[str], per_kw: int = 8) -> Dict[str, Any]:
+    hits: Dict[str, Any] = {}
+    for kw in keywords:
+        k = (kw or "").strip().lower()
+        if not k:
+            continue
+        found = []
+        for step, lines in pages:
+            for i, line in enumerate(lines):
+                if k in line.lower():
+                    ctx = " / ".join(lines[max(0, i - 1): i + 2])
+                    found.append({"screen": step, "snippet": ctx[:200]})
+        hits[kw] = {"count": len(found), "where": found[:per_kw]}
+    return hits
+
+
+def _image_sig(desk, hwnd: int):
+    try:
+        img, _ = desk.capture_window_background(hwnd, draw_grid=False)
+        if img is None:
+            return None, None
+        small = img.convert("L").resize((64, 48))
+        return bytes(small.getdata()), img
+    except Exception:
+        return None, None
+
+
+async def read_pages(desk, hwnd: int, args: Dict[str, Any], stopped, sanitize=lambda s: s) -> Dict[str, Any]:
+    import win32con
+    import win32gui
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return {"ok": False, "error": "找不到這個視窗，請先用 list_windows 取得正確的 hwnd"}
+    next_key = str(args.get("next_key") or "pagedown").lower()
+    if next_key not in PAGE_KEYS:
+        return {"ok": False, "error": f"next_key 只能是：{', '.join(sorted(PAGE_KEYS))}"}
+    max_pages = max(1, min(int(args.get("max_pages") or 150), 400))
+    keywords = [str(k) for k in (args.get("keywords") or []) if str(k).strip()]
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    await asyncio.sleep(0.4)
+    if win32gui.GetForegroundWindow() != hwnd:
+        return {"ok": False, "error": "沒辦法把這個視窗叫到前景，所以沒有捲動（避免把按鍵送到別的程式）。"}
+    if args.get("from_start", True):
+        await asyncio.to_thread(press_chords, parse_keys("home"), 1, stopped)
+        await asyncio.sleep(0.8)
+
+    docs = await asyncio.to_thread(_doc_controls, hwnd)
+    seen: set = set()
+    pages: List[Tuple[int, List[str]]] = []
+    used_ocr = False
+    same, stop_reason, step = 0, "", 0
+    prev_sig = None
+    for step in range(1, max_pages + 1):
+        if stopped():
+            stop_reason = "緊急停止"
+            break
+        text = await asyncio.to_thread(_read_docs, docs) if docs else ""
+        sig, img = await asyncio.to_thread(_image_sig, desk, hwnd)
+        if not text.strip() and img is not None:   # 沒有無障礙文字（例如圖片型投影片）→ 用 OCR
+            text = await asyncio.to_thread(_ocr_pil, img)
+            used_ocr = used_ocr or bool(text.strip())
+        new = merge_new_lines(seen, sanitize(text))
+        if new:
+            pages.append((step, new))
+        same = same + 1 if (not new and sig is not None and sig == prev_sig) else 0
+        if same >= 2:
+            stop_reason = "已到最後（連續往下捲畫面都沒有變化）"
+            break
+        prev_sig = sig
+        if win32gui.GetForegroundWindow() != hwnd:
+            stop_reason = "使用者切到別的視窗，為避免按鍵送錯地方已停止"
+            break
+        await asyncio.to_thread(press_chords, parse_keys(next_key), 1, stopped)
+        await asyncio.sleep(0.7)
+        if step % 10 == 0 or not docs:   # 文件檢視器可能重建文件區，定期重找
+            docs = await asyncio.to_thread(_doc_controls, hwnd)
+    else:
+        stop_reason = f"已達上限 {max_pages} 次"
+
+    full = "\n".join(f"--- 第 {st} 個畫面 ---\n" + "\n".join(lines) for st, lines in pages)
+    saved = ""
+    try:
+        from core import runtime_paths as _rp
+        d = _rp.writable_data_dir("page_reads")
+        f = d / f"read_{int(time.time())}_{hwnd}.txt"
+        f.write_text(full, encoding="utf-8")
+        saved = str(f)
+    except Exception:
+        pass
+    out: Dict[str, Any] = {"ok": True, "screens_read": step, "stopped_because": stop_reason,
+                           "used_ocr": used_ocr, "total_chars": len(full)}
+    if keywords:
+        out["keyword_hits"] = keyword_hits(pages, keywords)
+    limit = 15000
+    out["text"] = full[:limit]
+    if len(full) > limit:
+        out["text_truncated"] = True
+        out["hint"] = f"全文太長只回傳前 {limit} 字；完整內容已存到 saved_to，可用 read_local_file 讀取其餘部分。"
+    if saved:
+        out["saved_to"] = saved
+    if len(pages) <= 1 and step > 2:
+        out["warning"] = ("往下捲之後畫面沒有變化，可能鍵盤焦點不在文件上：先用 click_screen 點一下文件內容的空白處，"
+                          "或換 next_key（例如 down、space）再試。")
+    return out
+
+
+def _ocr_pil(img) -> str:
+    import os as _os
+    import tempfile as _tf
+    from core.local_tools import ocr_image_file
+    fd, tmp = _tf.mkstemp(suffix=".png")
+    _os.close(fd)
+    try:
+        img.convert("RGB").save(tmp, "PNG")
+        return ocr_image_file(tmp)
+    finally:
+        try:
+            _os.remove(tmp)
+        except OSError:
+            pass
+
+
 async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Optional[str]]:
     sec = getattr(brain, "security_guard", None)
     desk = getattr(brain, "desktop", None)
@@ -242,12 +572,30 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
             if not ok_slot:
                 return result(ok=False, deferred_by_dnd=True, message=reason)
 
+        if name == READ_PAGES_TOOL:
+            sanitize = getattr(sec, "sanitize_secrets", None) or (lambda t: t)
+            return result(**await read_pages(desk, int(args.get("hwnd") or 0), args, stopped, sanitize))
+
         if name == "computer_key":
+            from core.agent_cursor_controller import agent_cursor
+            from core.execution_engine import post_verifier
+
             keys = str(args.get("keys", ""))
             chords = parse_keys(keys)
+            before_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
+            agent_cursor.emit_type(label=f"快捷鍵 {keys[:24]}")
             n = await asyncio.to_thread(press_chords, chords, int(args.get("repeat") or 1), stopped)
-            return result(ok=True, keys=keys, pressed=n, hint="按完後請截圖或讀結構樹確認畫面變化")
+            await asyncio.sleep(0.10)
+            after_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
+            return result(
+                ok=True,
+                keys=keys,
+                pressed=n,
+                verification=post_verifier.verify(before_snap, after_snap, action_name="computer_key"),
+                hint="按完後請依 verification 或重新截圖／讀結構樹確認畫面變化",
+            )
 
+        from core.agent_cursor_controller import agent_cursor
         from pynput.mouse import Button, Controller
         mouse = getattr(desk, "mouse", None) or Controller()
         scale = input_scale()
@@ -258,38 +606,91 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
             direction = str(args.get("direction", "down")).lower()
             dx, dy = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}.get(direction, (0, -1))
             if desk is not None:
-                await asyncio.to_thread(desk.move_mouse_humanlike, x, y)
+                await asyncio.to_thread(desk.move_mouse_humanlike, x, y, 0.25, f"滾動 {direction}")
             else:
                 mouse.position = (x, y)
+            agent_cursor.emit_scroll(x, y, direction=direction, amount=amount)
             for _ in range(amount):
                 if stopped():
                     break
                 mouse.scroll(dx, dy)
                 await asyncio.sleep(0.04)
-            return result(ok=True, x=args.get("x"), y=args.get("y"), direction=direction, amount=amount)
+            return result(ok=True, x=x, y=y, direction=direction, amount=amount)
 
         if name == "computer_drag":
-            fx, fy = _scaled(int(args["from_x"]), int(args["from_y"]), scale)
-            tx, ty = _scaled(int(args["to_x"]), int(args["to_y"]), scale)
+            args = normalize_drag_args(args)
+            area = None
+            eid = str(args.get("element_id") or "").strip()
+            if eid:   # 在某個元件（例如畫布）看得到的範圍裡，用百分比換算座標
+                area = await asyncio.to_thread(_element_visible_rect, desk, eid)
+                if not area:
+                    return result(ok=False, error=f"找不到元件 {eid} 或它目前不在畫面上；"
+                                                  "請先用 inspect_accessibility_tree 重新讀一次再用新的 #ID")
+                (fx0, fy0), (tx0, ty0) = drag_points_in_area(area, args)
+            else:
+                missing = [k for k in ("from_x", "from_y", "to_x", "to_y") if args.get(k) is None]
+                if missing:
+                    return result(ok=False, error="沒有 element_id 時要給 from_x、from_y、to_x、to_y 四個螢幕座標")
+                fx0, fy0, tx0, ty0 = (int(round(float(args[k]))) for k in ("from_x", "from_y", "to_x", "to_y"))
+            fx, fy = _scaled(fx0, fy0, scale)
+            tx, ty = _scaled(tx0, ty0, scale)
 
             def _drag():
                 if desk is not None:
-                    desk.move_mouse_humanlike(fx, fy)
+                    desk.move_mouse_humanlike(fx, fy, 0.25, "拖曳起點")
                 else:
                     mouse.position = (fx, fy)
+                agent_cursor.emit_drag(fx, fy, phase="start", label="按住拖曳")
                 mouse.press(Button.left)
                 try:
                     time.sleep(0.08)
                     if desk is not None:
-                        desk.move_mouse_humanlike(tx, ty, duration=0.5)
+                        desk.move_mouse_humanlike(tx, ty, duration=0.48, label="拖曳移動中")
                     else:
                         mouse.position = (tx, ty)
+                    agent_cursor.emit_drag(tx, ty, phase="end", label="放開拖曳")
                     time.sleep(0.08)
                 finally:
                     mouse.release(Button.left)
 
+            # 拖曳前後：起點／終點落在哪個元件、路徑中段的畫面有沒有變（讓模型知道這次拖曳到底有沒有效果）
+            from core.execution_engine import gui_grounder, post_verifier
+
+            def _hit(x, y):
+                try:
+                    g = gui_grounder.ground_point(x, y, allow_snap=False)
+                    return {"label": g.to_summary_dict().get("hit_element", ""),
+                            "rect": tuple(g.control_rect) if g.control_rect else None}
+                except Exception:
+                    return {"label": "", "rect": None}
+            box = (min(fx, tx) - 24, min(fy, ty) - 24, max(fx, tx) + 24, max(fy, ty) + 24)
+            start_hit, end_hit = await asyncio.to_thread(_hit, fx, fy), await asyncio.to_thread(_hit, tx, ty)
+            start_on, end_on = start_hit["label"], end_hit["label"]
+            span_warning = drag_span_warning((fx, fy), (tx, ty), start_hit, end_hit)
+            before_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
+            before_img = await asyncio.to_thread(_grab_gray, box)
             await asyncio.to_thread(_drag)
-            return result(ok=True, dragged_from=[args["from_x"], args["from_y"]], dragged_to=[args["to_x"], args["to_y"]])
+            await asyncio.sleep(0.15)
+            after_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
+            after_img = await asyncio.to_thread(_grab_gray, box)
+            verification = post_verifier.verify(before_snap, after_snap, action_name="computer_drag")
+            area_change = _changed_ratio(before_img, after_img)
+            if area_change >= 0:
+                verification["drag_area_change"] = round(area_change, 4)
+                if area_change >= 0.001:
+                    verification["ui_changed"] = True
+            out = dict(ok=True)
+            if span_warning:   # 放最前面，免得被後面一長串驗證資料淹沒
+                out["span_warning"] = "⚠️ " + span_warning
+            if area:
+                out["within_element"] = {"element_id": eid, "visible_rect": list(area)}
+            out.update(dragged_from=[fx, fy], dragged_to=[tx, ty],
+                       start_on=start_on, end_on=end_on, verification=verification)
+            if not verification.get("ui_changed"):
+                out["hint"] = ("拖曳之後路徑附近的畫面、視窗與焦點都沒有變化，這次拖曳很可能沒有效果："
+                               "請確認起點真的在要操作的區域裡（看 start_on 命中的元件）、需要的工具有選對，再試一次；"
+                               "可以帶 element_id（要操作那塊區域的 #ID）讓系統用區域範圍算座標")
+            return result(**out)
     except (ValueError, KeyError) as e:
         return result(ok=False, error=str(e))
     except Exception as e:

@@ -32,12 +32,19 @@ from scripts.setup_startup_and_shortcut import configure_windows_autostart
 BASE_DIR = Path(__file__).resolve().parent
 UI_HTML_PATH = BASE_DIR / "ui" / "index.html"
 
+from core.user_data_vault import bootstrap_user_isolation
+bootstrap_user_isolation()
+
 settings_manager = SettingsManager()
 api_manager = ApiManager()
 
 context_guard = ContextGuard(settings_manager)
 security_guard = SecurityGuard(settings_manager, api_manager=api_manager)
 api_manager.set_security_guard(security_guard)
+try:  # 和桌面版一致：沿用使用者在介面存的執行模式
+    security_guard.set_execution_mode(settings_manager.get("execution_mode", "default") or "default")
+except Exception:  # noqa: BLE001
+    pass
 desktop_controller = DesktopController(context_guard, security_guard)
 web_auditor = WebAuditor(settings_manager, security_guard)
 agent_brain = AgentBrain(
@@ -172,9 +179,46 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Gemini Desktop Agent", lifespan=lifespan)
 
+# 每次啟動隨機產生的 API 權杖：只嵌在本機 UI 頁面裡。外部網站拿不到（跨來源讀不到頁面內容），
+# 沒帶 Origin 的請求（本機其他程式、curl）也必須附上這個權杖才能呼叫 /api/*，不再「沒 Origin 就放行」。
+import hmac as _hmac
+import secrets as _secrets
+
+_API_TOKEN = _secrets.token_urlsafe(32)
+_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "[::1]", "::1")
+_TOKEN_SCRIPT = (
+    "<script>(function(){var T=%s;window.__SYNTRA_TOKEN=T;var f=window.fetch;"
+    "window.fetch=function(u,o){o=o||{};try{var url=new URL(u,location.href);"
+    "if(url.origin===location.origin&&url.pathname.indexOf('/api/')===0){var h=new Headers(o.headers||{});"
+    "h.set('X-Syntra-Token',T);o.headers=h;}}catch(e){}return f.call(this,u,o);};"
+    "var W=window.WebSocket;window.WebSocket=function(u,p){try{var url=new URL(u,location.href);"
+    "if(url.host===location.host&&url.pathname==='/ws'){url.searchParams.set('token',T);u=url.toString();}}catch(e){}"
+    "return p===undefined?new W(u):new W(u,p);};window.WebSocket.prototype=W.prototype;"
+    "['CONNECTING','OPEN','CLOSING','CLOSED'].forEach(function(k){window.WebSocket[k]=W[k];});})();</script>"
+)
+
+
+def _host_ok(host_header: Optional[str]) -> bool:
+    """擋 DNS rebinding：Host 必須是本機名稱。"""
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):
+        name = host.split("]")[0] + "]"
+    else:
+        name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return name in _ALLOWED_HOSTS
+
+
+def _token_ok(value: Optional[str]) -> bool:
+    return bool(value) and _hmac.compare_digest(str(value), _API_TOKEN)
+
+
 @app.middleware("http")
 async def security_origin_check_middleware(request, call_next):
     # 防禦外部網站透過瀏覽器 Drive-By 操縱本地 127.0.0.1 服務 (Anti-Localhost Hijacking / Anti-CSRF)
+    if not _host_ok(request.headers.get("host")):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "Invalid host"})
+    if request.url.path.startswith("/api/") and not _token_ok(request.headers.get("x-syntra-token")):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "缺少或錯誤的 API 權杖（請從 Syntra 本機介面操作）"})
     origin = request.headers.get("origin")
     if origin:
         try:
@@ -228,7 +272,11 @@ async def healthz():
 @app.get("/", response_class=HTMLResponse)
 async def serve_ui():
     if UI_HTML_PATH.exists():
-        return HTMLResponse(UI_HTML_PATH.read_text(encoding="utf-8"))
+        import json as _json
+        page = UI_HTML_PATH.read_text(encoding="utf-8")
+        inject = _TOKEN_SCRIPT % _json.dumps(_API_TOKEN)
+        page = page.replace("<head>", "<head>" + inject, 1) if "<head>" in page else inject + page
+        return HTMLResponse(page, headers={"Cache-Control": "no-store"})
     return HTMLResponse("<h1>UI file missing</h1>", status_code=404)
 
 
@@ -415,6 +463,9 @@ async def sync_google_habits():
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    if not _host_ok(ws.headers.get("host")) or not _token_ok(ws.query_params.get("token")):
+        await ws.close(code=1008, reason="Missing or invalid token")
+        return
     origin = ws.headers.get("origin")
     if origin:
         try:

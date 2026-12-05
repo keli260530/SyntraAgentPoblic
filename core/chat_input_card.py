@@ -28,6 +28,7 @@ from PyQt5.QtWidgets import (
 )
 
 from core.slash_commands import SlashCommandManager
+from ui.model_selector_popup import DefaultModelMetadataResolver, ModelOptionEntry, ModelSelectorPopup
 
 
 class PromptTextEdit(QTextEdit):
@@ -205,6 +206,321 @@ class AttachmentThumbnailChip(QFrame):
         layout.addWidget(btn_close)
 
 
+class _ElidedQueueLabel(QLabel):
+    """單行自動省略號文字標籤（滑鼠懸停顯示完整排隊訊息，避免長句撐爆視窗寬度）。"""
+
+    def __init__(self, full_text: str = "", steer_now: bool = False, parent=None):
+        super().__init__(parent)
+        self._full_text = full_text or ""
+        self._steer_now = steer_now
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setMinimumWidth(80)
+        self.setToolTip(self._full_text)
+        self._update_elided()
+
+    def set_payload(self, full_text: str, steer_now: bool = False):
+        self._full_text = full_text or ""
+        self._steer_now = steer_now
+        self.setToolTip(self._full_text)
+        self._update_elided()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def _update_elided(self):
+        one_line = " ↵ ".join(ln.strip() for ln in self._full_text.splitlines() if ln.strip())
+        prefix = "⚡ 優先併入 · " if self._steer_now else ""
+        avail = max(60, self.width() - 8)
+        elided = self.fontMetrics().elidedText(prefix + one_line, Qt.ElideRight, avail)
+        super().setText(elided)
+        if self._steer_now:
+            self.setStyleSheet("color: #7dd3fc; font-size: 13px; font-weight: 500; background: transparent; border: none;")
+        else:
+            self.setStyleSheet("color: #e5e7eb; font-size: 13px; background: transparent; border: none;")
+
+
+class QueuedMessageRow(QFrame):
+    """單筆待辦佇列列：左側顯示排隊訊息內容，右側提供『→ 立即送出／優先併入』、『✏️ 編輯』、『🗑️ 刪除』三顆互動按鈕。"""
+    sig_send_now = pyqtSignal(int)
+    sig_edit = pyqtSignal(int)
+    sig_delete = pyqtSignal(int)
+
+    def __init__(self, index: int, text: str, steer_now: bool = False, parent=None):
+        super().__init__(parent)
+        self.index = index
+        self.raw_text = text
+        self.steer_now = steer_now
+        self.setObjectName("queuedMessageRow")
+        self.setStyleSheet("""
+            QFrame#queuedMessageRow {
+                background: transparent;
+                border: none;
+                border-radius: 6px;
+            }
+            QFrame#queuedMessageRow:hover {
+                background: rgba(255, 255, 255, 0.045);
+            }
+        """)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(6, 4, 4, 4)
+        row.setSpacing(6)
+
+        self.lbl_text = _ElidedQueueLabel(text, steer_now=steer_now, parent=self)
+        row.addWidget(self.lbl_text, 1)
+
+        btn_style = """
+            QPushButton {
+                background: transparent;
+                border: none;
+                border-radius: 5px;
+                padding: 0px;
+            }
+            QPushButton:hover {
+                background: rgba(255, 255, 255, 0.10);
+            }
+            QPushButton:pressed {
+                background: rgba(56, 189, 248, 0.20);
+            }
+        """
+
+        self.btn_send_now = QPushButton("")
+        self.btn_send_now.setFixedSize(24, 24)
+        self.btn_send_now.setIconSize(QSize(15, 15))
+        self.btn_send_now.setCursor(Qt.PointingHandCursor)
+        self.btn_send_now.setIcon(self._make_action_icon("arrow", "#38bdf8" if steer_now else "#9ca3af"))
+        self.btn_send_now.setToolTip("立即插隊送出（若代理正在執行，將於下一階段優先一併處理；若已閒置則立即送出）")
+        self.btn_send_now.setStyleSheet(btn_style)
+        self.btn_send_now.clicked.connect(lambda: self.sig_send_now.emit(self.index))
+        row.addWidget(self.btn_send_now)
+
+        self.btn_edit = QPushButton("")
+        self.btn_edit.setFixedSize(24, 24)
+        self.btn_edit.setIconSize(QSize(15, 15))
+        self.btn_edit.setCursor(Qt.PointingHandCursor)
+        self.btn_edit.setIcon(self._make_action_icon("pencil", "#9ca3af"))
+        self.btn_edit.setToolTip("編輯此排隊訊息（撤回至下方輸入框修改）")
+        self.btn_edit.setStyleSheet(btn_style)
+        self.btn_edit.clicked.connect(lambda: self.sig_edit.emit(self.index))
+        row.addWidget(self.btn_edit)
+
+        self.btn_delete = QPushButton("")
+        self.btn_delete.setFixedSize(24, 24)
+        self.btn_delete.setIconSize(QSize(15, 15))
+        self.btn_delete.setCursor(Qt.PointingHandCursor)
+        self.btn_delete.setIcon(self._make_action_icon("trash", "#9ca3af"))
+        self.btn_delete.setToolTip("刪除此排隊訊息")
+        self.btn_delete.setStyleSheet(
+            btn_style
+            + "QPushButton:hover { background: rgba(239, 68, 68, 0.20); }"
+        )
+        self.btn_delete.clicked.connect(lambda: self.sig_delete.emit(self.index))
+        row.addWidget(self.btn_delete)
+
+    @staticmethod
+    def _make_action_icon(kind: str, hex_color: str = "#9ca3af") -> QIcon:
+        from PyQt5.QtGui import QPen, QPolygonF
+        from PyQt5.QtCore import QPointF
+
+        pm = QPixmap(24, 24)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(QColor(hex_color), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+
+        if kind == "arrow":
+            p.drawLine(5, 12, 18, 12)
+            p.drawLine(13, 7, 18, 12)
+            p.drawLine(13, 17, 18, 12)
+        elif kind == "pencil":
+            poly = QPolygonF([
+                QPointF(15.5, 5.0),
+                QPointF(19.0, 8.5),
+                QPointF(9.5, 18.0),
+                QPointF(5.5, 18.5),
+                QPointF(6.0, 14.5),
+            ])
+            p.drawPolygon(poly)
+            p.drawLine(13, 7, 17, 11)
+        elif kind == "trash":
+            p.drawLine(5, 7, 19, 7)
+            p.drawLine(9, 7, 10, 5)
+            p.drawLine(10, 5, 14, 5)
+            p.drawLine(14, 5, 15, 7)
+            p.drawRoundedRect(7, 7, 10, 12, 1.5, 1.5)
+            p.drawLine(10, 10, 10, 16)
+            p.drawLine(14, 10, 14, 16)
+        elif kind == "chevron_down":
+            p.drawLine(6, 9, 12, 15)
+            p.drawLine(12, 15, 18, 9)
+        elif kind == "chevron_right":
+            p.drawLine(9, 6, 15, 12)
+            p.drawLine(15, 12, 9, 18)
+
+        p.end()
+        return QIcon(pm)
+
+
+class QueuedMessagesCard(QFrame):
+    """
+    待辦輸入佇列面板（對齊 Queued Messages 視覺與互動設計）：
+    - 頂部顯示 `Queued Messages [N]  代理完成後自動送出（階段間可合併處理）` 與展開／收合按鈕 `⌄`
+    - 下方逐列顯示排隊中的提示詞，每列支援 `→`（立即插隊／優先併入）、`✏️`（退回編輯）、`🗑️`（刪除）
+    - 佇列為空時自動隱藏，有排隊項目時自動浮現於輸入框正上方
+    """
+    sig_send_now = pyqtSignal(int)
+    sig_edit_item = pyqtSignal(int)
+    sig_delete_item = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("queuedMessagesCard")
+        self._expanded = True
+        self._items: List[Dict[str, Any]] = []
+        self._rows: List[QueuedMessageRow] = []
+
+        self.setStyleSheet("""
+            QFrame#queuedMessagesCard {
+                background: #181a20;
+                border: 1px solid rgba(255, 255, 255, 0.10);
+                border-radius: 12px;
+            }
+        """)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 7, 10, 7)
+        root.setSpacing(4)
+
+        # 標題列
+        self.header_widget = QWidget(self)
+        self.header_widget.setCursor(Qt.PointingHandCursor)
+        self.header_widget.installEventFilter(self)
+        hdr = QHBoxLayout(self.header_widget)
+        hdr.setContentsMargins(2, 0, 2, 0)
+        hdr.setSpacing(8)
+
+        self.lbl_title = QLabel("Queued Messages")
+        self.lbl_title.setStyleSheet("color: #9ca3af; font-size: 12px; font-weight: 600; background: transparent; border: none;")
+        hdr.addWidget(self.lbl_title)
+
+        self.lbl_count = QLabel("0")
+        self.lbl_count.setAlignment(Qt.AlignCenter)
+        self.lbl_count.setMinimumWidth(20)
+        self.lbl_count.setFixedHeight(18)
+        self.lbl_count.setStyleSheet("""
+            QLabel {
+                background: rgba(255, 255, 255, 0.12);
+                color: #f3f4f6;
+                border-radius: 9px;
+                padding: 0px 6px;
+                font-size: 11px;
+                font-weight: 700;
+            }
+        """)
+        hdr.addWidget(self.lbl_count)
+
+        self.lbl_subtitle = QLabel("Sends after agent finishes working · 完成後自動送出（點 → 優先併入）")
+        self.lbl_subtitle.setStyleSheet("color: #6b7280; font-size: 11.5px; background: transparent; border: none;")
+        hdr.addWidget(self.lbl_subtitle, 1)
+
+        self.btn_toggle = QPushButton("")
+        self.btn_toggle.setFixedSize(22, 22)
+        self.btn_toggle.setIconSize(QSize(14, 14))
+        self.btn_toggle.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle.setToolTip("展開／收合排隊訊息清單")
+        self.btn_toggle.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                border: none;
+                border-radius: 4px;
+            }
+            QPushButton:hover {
+                background: rgba(255, 255, 255, 0.08);
+            }
+        """)
+        self.btn_toggle.clicked.connect(self.toggle_expanded)
+        hdr.addWidget(self.btn_toggle)
+        root.addWidget(self.header_widget)
+
+        # 佇列項目捲動區
+        self.scroll_items = QScrollArea(self)
+        self.scroll_items.setWidgetResizable(True)
+        self.scroll_items.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll_items.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_items.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+
+        self.items_host = QWidget()
+        self.items_host.setStyleSheet("background: transparent;")
+        self.items_layout = QVBoxLayout(self.items_host)
+        self.items_layout.setContentsMargins(0, 2, 0, 0)
+        self.items_layout.setSpacing(2)
+        self.scroll_items.setWidget(self.items_host)
+        root.addWidget(self.scroll_items)
+
+        self._refresh_chevron()
+        self.hide()
+
+    def eventFilter(self, obj, event):
+        if obj is self.header_widget and event.type() == QEvent.MouseButtonRelease:
+            if event.button() == Qt.LeftButton:
+                self.toggle_expanded()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _refresh_chevron(self):
+        icon_name = "chevron_down" if self._expanded else "chevron_right"
+        self.btn_toggle.setIcon(QueuedMessageRow._make_action_icon(icon_name, "#9ca3af"))
+
+    def toggle_expanded(self):
+        self._expanded = not self._expanded
+        self._refresh_chevron()
+        self.scroll_items.setVisible(self._expanded and bool(self._items))
+        self.updateGeometry()
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def set_items(self, items: List[Any]):
+        """更新佇列顯示清單；items 可為 List[str] 或 List[{'text': str, 'steer_now': bool}]。"""
+        normalized: List[Dict[str, Any]] = []
+        for it in items or []:
+            if isinstance(it, dict):
+                txt = str(it.get("text") or "").strip()
+                if txt:
+                    normalized.append({"text": txt, "steer_now": bool(it.get("steer_now", False))})
+            else:
+                txt = str(it or "").strip()
+                if txt:
+                    normalized.append({"text": txt, "steer_now": False})
+
+        self._items = normalized
+        for r in self._rows:
+            self.items_layout.removeWidget(r)
+            r.deleteLater()
+        self._rows.clear()
+
+        if not normalized:
+            self.lbl_count.setText("0")
+            self.hide()
+            return
+
+        self.lbl_count.setText(str(len(normalized)))
+        for idx, entry in enumerate(normalized):
+            row = QueuedMessageRow(idx, entry["text"], steer_now=entry["steer_now"], parent=self.items_host)
+            row.sig_send_now.connect(self.sig_send_now.emit)
+            row.sig_edit.connect(self.sig_edit_item.emit)
+            row.sig_delete.connect(self.sig_delete_item.emit)
+            self.items_layout.addWidget(row)
+            self._rows.append(row)
+
+        row_h = 34
+        target_h = min(156, max(34, len(normalized) * row_h + 4))
+        self.scroll_items.setFixedHeight(target_h)
+        self.scroll_items.setVisible(self._expanded)
+        self.show()
+
+
 class ChatInputCard(QFrame):
     """
     現代整合卡片式輸入容器 (對齊圖五設計)：
@@ -216,6 +532,7 @@ class ChatInputCard(QFrame):
         - 右側：執行/審批模式切換器 (圖四選單)、📸 快捷截圖、圓形藍色發送鍵 (➔)
     """
     sig_send_prompt = pyqtSignal(str)
+    sig_stop_turn = pyqtSignal()
     sig_request_files = pyqtSignal()
     sig_request_folder = pyqtSignal()
     sig_request_snap = pyqtSignal()
@@ -450,13 +767,30 @@ class ChatInputCard(QFrame):
         self.btn_snap_quick.clicked.connect(self.sig_request_snap.emit)
         bottom_row.addWidget(self.btn_snap_quick)
 
-        # 右側核心：圓形藍色發送鍵 (↑ 送出 / ■ 終止，使用向量 QIcon 避免字型/ClearType 殘影)
+        # 右側核心：執行中獨立停止鈕 (■) + 圓形藍色送出／入列鍵 (↑)
+        self._is_running = False
+        self.btn_stop_turn = QPushButton("")
+        self.btn_stop_turn.setFixedSize(30, 30)
+        self.btn_stop_turn.setCursor(Qt.PointingHandCursor)
+        self.btn_stop_turn.setIconSize(QSize(18, 18))
+        self.btn_stop_turn.setIcon(self._make_send_or_stop_icon(True))
+        self.btn_stop_turn.setToolTip("停止這一輪（保留輸入框草稿與其他代理分頁）")
+        self.btn_stop_turn.setStyleSheet(
+            "QPushButton { background: #334155; border: 1px solid #475569; border-radius: 15px; padding: 0px; }"
+            "QPushButton:hover { background: #475569; }"
+            "QPushButton:pressed { background: #1e293b; }"
+        )
+        self.btn_stop_turn.clicked.connect(self.sig_stop_turn.emit)
+        self.btn_stop_turn.hide()
+        bottom_row.addWidget(self.btn_stop_turn)
+
         self.btn_send = QPushButton("")
         self.btn_send.setFixedSize(30, 30)
         self.btn_send.setCursor(Qt.PointingHandCursor)
         self.btn_send.setIconSize(QSize(18, 18))
         self.btn_send.clicked.connect(self._on_send_clicked)
         bottom_row.addWidget(self.btn_send)
+        self.text_edit.textChanged.connect(self._sync_running_send_visibility)
         self.set_running(False)
 
         self.card_layout.addLayout(bottom_row)
@@ -465,8 +799,11 @@ class ChatInputCard(QFrame):
         self._attached_chips: Dict[str, AttachmentThumbnailChip] = {}
         self._current_model_id = "auto_router"
         self._available_models: List[Dict[str, Any]] = []
+        self._model_resolver = DefaultModelMetadataResolver()
+        self._model_popup: Optional[ModelSelectorPopup] = None
         self._current_mode = "turbo"
         self._all_commands = SlashCommandManager.get_command_list()
+        self._sync_model_button_display()
 
     # ================= 指令內嵌面板控制 =================
 
@@ -648,94 +985,59 @@ class ChatInputCard(QFrame):
         menu.exec_(pos)
 
     def set_available_models(self, catalog: List[Dict[str, Any]], current_selected: str):
-        """接收 ApiManager 解析出的可用模型清單並更新狀態"""
-        self._available_models = catalog
+        """接收 ApiManager 解析出的可用模型清單並同步更新按鈕標籤與懸停提示"""
+        self._available_models = list(catalog or [])
         self._current_model_id = current_selected or "auto_router"
+        self._sync_model_button_display()
 
-        display = "🤖 智慧自動路由"
-        for m in catalog:
-            if m.get("full_id") == self._current_model_id:
-                display = m.get("display_name", display)
-                break
-        self.btn_model.setText(f"{display} ▾")
+    def _resolve_active_model_entry(self) -> Optional[ModelOptionEntry]:
+        entries = self._model_resolver.resolve_catalog(self._available_models, include_auto_router=True)
+        for entry in entries:
+            if entry.full_id == self._current_model_id or entry.model_id == self._current_model_id:
+                return entry
+        return entries[0] if entries else None
+
+    def _sync_model_button_display(self) -> None:
+        entry = self._resolve_active_model_entry()
+        self.btn_model.setText(
+            DefaultModelMetadataResolver.format_compact_button_label(entry, self._current_model_id)
+        )
+        if entry is not None:
+            self.btn_model.setToolTip(
+                f"{entry.hint_title}\n{entry.hint_body}\n（點擊開啟尺寸受限選單與模糊搜尋）"
+            )
+        else:
+            self.btn_model.setToolTip("切換目前使用的 AI 模型（支援模糊搜尋與能力提示）")
+
+    def _ensure_model_popup(self) -> ModelSelectorPopup:
+        if self._model_popup is None:
+            self._model_popup = ModelSelectorPopup(
+                self,
+                resolver=self._model_resolver,
+                title_text="Model · 模型選擇與智慧路由",
+                show_api_settings_button=True,
+            )
+            self._model_popup.sig_model_selected.connect(self._select_model)
+            self._model_popup.sig_open_api_manager.connect(self.sig_open_api_manager.emit)
+        return self._model_popup
 
     def _show_model_menu(self):
-        """彈出「Model」可用模型選單 (圖三)"""
-        menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu {
-                background: #181d28;
-                border: 1px solid #334155;
-                border-radius: 8px;
-                padding: 4px;
-                color: #e2e8f0;
-            }
-            QMenu::item {
-                padding: 6px 18px;
-                border-radius: 4px;
-                font-size: 13px;
-            }
-            QMenu::item:selected {
-                background: #0284c7;
-                color: #ffffff;
-            }
-            QMenu::separator {
-                height: 1px;
-                background: #334155;
-                margin: 4px 8px;
-            }
-        """)
+        """彈出尺寸受限、內建模糊搜尋與能力提示之單欄「Model」選單"""
+        if self._model_popup is not None and self._model_popup.isVisible():
+            self._model_popup.close()
+            return
+        popup = self._ensure_model_popup()
+        popup.set_catalog(
+            self._available_models,
+            self._current_model_id,
+            include_auto_router=True,
+        )
+        popup.popup_anchored_to(self.btn_model)
 
-        act_title = QAction("Model", menu)
-        act_title.setEnabled(False)
-        menu.addAction(act_title)
-        menu.addSeparator()
-
-        is_auto = (self._current_model_id == "auto_router")
-        act_auto = QAction(f"{'✓ ' if is_auto else '    '}🤖 智慧自動路由 (動態分配視覺/推理/代碼)", menu)
-        act_auto.triggered.connect(lambda: self._select_model("auto_router", "🤖 智慧自動路由"))
-        menu.addAction(act_auto)
-
-        if self._available_models:
-            menu.addSeparator()
-            for m in self._available_models:
-                m_id = m.get("full_id")
-                m_name = m.get("display_name")
-                tag = "🟢" if m.get("has_key") else "⚪"
-                is_sel = (self._current_model_id == m_id)
-                check_str = "✓ " if is_sel else "    "
-                act = QAction(f"{check_str}{tag} {m_name}", menu)
-                act.triggered.connect(lambda checked, mid=m_id, name=m_name: self._select_model(mid, name))
-                menu.addAction(act)
-        else:
-            menu.addSeparator()
-            presets = [
-                ("gemini-2.5-flash", "Gemini 2.5 Flash"),
-                ("gemini-2.5-pro", "Gemini 2.5 Pro"),
-                ("gpt-4o", "OpenAI GPT-4o"),
-                ("claude-3-7-sonnet", "Claude 3.7 Sonnet"),
-                ("deepseek-chat", "DeepSeek V3"),
-            ]
-            for p_id, p_name in presets:
-                is_sel = (self._current_model_id == p_id)
-                check_str = "✓ " if is_sel else "    "
-                act = QAction(f"{check_str}⚡ {p_name}", menu)
-                act.triggered.connect(lambda checked, mid=p_id, name=p_name: self._select_model(mid, name))
-                menu.addAction(act)
-
-        menu.addSeparator()
-        act_settings = QAction("⚙️ View Usage / API 設定與金鑰管理...", menu)
-        act_settings.triggered.connect(self.sig_open_api_manager.emit)
-        menu.addAction(act_settings)
-
-        pos = self.btn_model.mapToGlobal(QPoint(0, -menu.sizeHint().height() - 4))
-        menu.exec_(pos)
-
-    def _select_model(self, model_id: str, display_name: str):
-        self._current_model_id = model_id
-        clean_name = display_name.replace("🤖 ", "").replace("⚡ ", "")
-        self.btn_model.setText(f"{clean_name} ▾")
-        self.sig_model_changed.emit(model_id)
+    def _select_model(self, model_id: str, display_name: str = ""):
+        self._current_model_id = model_id or "auto_router"
+        self._sync_model_button_display()
+        self.sig_model_changed.emit(self._current_model_id)
 
     def _show_mode_menu(self):
         """彈出執行/審批模式選單 (圖四)"""
@@ -819,17 +1121,28 @@ class ChatInputCard(QFrame):
         p.end()
         return QIcon(pm)
 
+    def _sync_running_send_visibility(self):
+        """執行期間：沒打字時只顯示乾淨的 ■ 停止鈕；一旦輸入文字，右側立刻浮現藍色 ↑ 入列送出鈕！"""
+        if not getattr(self, "_is_running", False):
+            self.btn_send.show()
+            return
+        has_text = bool(self.text_edit.toPlainText().strip())
+        self.btn_send.setVisible(has_text)
+
     def set_running(self, running: bool):
-        """切換送出 (↑) 與終止 (■) 狀態，確保單一圖示置中不重疊。"""
+        """切換執行狀態：執行中顯示獨立 ■ 停止鈕，且打字時並排顯示 ↑ 加入待辦佇列鈕。"""
+        self._is_running = bool(running)
+        self.btn_stop_turn.setVisible(self._is_running)
         self.btn_send.setText("")
-        self.btn_send.setIcon(self._make_send_or_stop_icon(running))
-        if running:
-            self.btn_send.setToolTip("停止這一輪（不會鎖定 agent）")
+        self.btn_send.setIcon(self._make_send_or_stop_icon(False))
+        if self._is_running:
+            self.btn_send.setToolTip("加入待辦佇列 (Enter) — 顯示於上方 Queued Messages，完成後自動送出或階段合併")
             self.btn_send.setStyleSheet(
-                "QPushButton { background: #334155; border: 1px solid #475569; border-radius: 15px; padding: 0px; }"
-                "QPushButton:hover { background: #475569; }"
-                "QPushButton:pressed { background: #1e293b; }"
+                "QPushButton { background: #0284c7; border: none; border-radius: 15px; padding: 0px; }"
+                "QPushButton:hover { background: #0369a1; }"
+                "QPushButton:pressed { background: #075985; }"
             )
+            self._sync_running_send_visibility()
         else:
             self.btn_send.setToolTip("送出指令 (Enter)")
             self.btn_send.setStyleSheet(
@@ -837,11 +1150,15 @@ class ChatInputCard(QFrame):
                 "QPushButton:hover { background: #0369a1; }"
                 "QPushButton:pressed { background: #075985; }"
             )
+            self.btn_send.show()
         self.btn_send.repaint()
 
     def _on_send_clicked(self):
         self.hide_slash_panel()
         text = self.text_edit.toPlainText().strip()
+        if getattr(self, "_is_running", False) and not text:
+            # 執行中且輸入框空白時按 Enter 不誤停任務（停止由明確的 ■ 按鈕負責）
+            return
         self.sig_send_prompt.emit(text)
 
     def clear_text(self):

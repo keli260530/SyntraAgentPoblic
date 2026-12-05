@@ -5,23 +5,26 @@
 使用 Windows 原生 Accessibility API (UIA 3.0) 替代或大幅輔助傳統純像素截圖。
 
 技術優勢：
-1. 0 截圖延遲、0 OCR 錯誤：直接由作業系統核心提取結構化控制項樹 (Accessibility Tree)。
-2. 毫秒級無損文字提取：完美取得編輯器、瀏覽器、文件之原始文字內容。
-3. 原生語義驅動：直接調用 InvokePattern / ValuePattern，無需模擬滑鼠即可點擊按鈕與輸入內容。
-4. 萬無一失的座標定位：取得控制項精確 BoundingRectangle，滑鼠點擊誤差為 0。
-5. Token 消耗降低 90%：相比一張 1080p 截圖消耗數千 Token，結構化文字樹僅需數百 Token。
+1. BFS 廣度優先掃描 + 空白容器不佔節點配額：防止深層側邊欄或 DOM 容器吃光節點上限。
+2. 跨執行緒 COM 自癒重綁 (Self-Healing Rebind)：記錄 RuntimeId / AutomationId / 名稱指紋，
+   跨執行緒或介面局部重繪時自動重綁活體控制項並同步最新座標。
+3. 原生語義驅動：支援 Invoke / Toggle / SelectionItem / ExpandCollapse / Value / Text Pattern，
+   並在操作捲軸外元件前自動呼叫 ScrollItemPattern.ScrollIntoView()。
 """
 
 import logging
 import os
 import sys
 import time
+from collections import deque
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
     import uiautomation as auto
     import pythoncom
+    if hasattr(auto, "Logger") and hasattr(auto.Logger, "SetLogFile"):
+        auto.Logger.SetLogFile("")
     UIA_AVAILABLE = True
 except ImportError:
     UIA_AVAILABLE = False
@@ -30,11 +33,35 @@ import win32gui
 import win32process
 
 
+
+_INVISIBLE = {"\ufffc", "\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"}
+
+
+def search_norm(text: str) -> str:
+    """搜尋用的正規化：全形轉半形、小寫、去掉空白與看不見的格式字元（例如 PDF 檢視器在數字前後插的方向標記）。"""
+    import unicodedata
+    t = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return "".join(ch for ch in t if not ch.isspace() and ch not in _INVISIBLE
+                   and unicodedata.category(ch) != "Cf")
+
+
+def fuzzy_score(term: str, hay: str) -> float:
+    """字面相似度（0～1）：用連續兩字的重疊比例，中英文都適用；只用來列出「最接近的候選」。"""
+    if not term or not hay:
+        return 0.0
+    if len(term) == 1:
+        return 0.5 if term in hay else 0.0
+    grams = {term[i:i + 2] for i in range(len(term) - 1)}
+    hay_grams = {hay[i:i + 2] for i in range(len(hay) - 1)}
+    return len(grams & hay_grams) / len(grams)
+
+
 class AccessibilityNode:
     """
     單一無障礙控制項節點 (Accessibility UI Node)
-    封裝 Windows UI Automation Control 的屬性、幾何位置與控制項 Pattern。
+    封裝 Windows UI Automation Control 的屬性、幾何位置、穩定指紋與控制項 Pattern。
     """
+
     def __init__(
         self,
         node_id: str,
@@ -48,6 +75,9 @@ class AccessibilityNode:
         is_focused: bool = False,
         supported_patterns: Optional[List[str]] = None,
         raw_control: Any = None,
+        hwnd: int = 0,
+        runtime_id: Tuple[int, ...] = (),
+        is_offscreen: bool = False,
     ):
         self.node_id = node_id  # 例如 "#1", "#2"
         self.name = (name or "").strip()
@@ -60,6 +90,9 @@ class AccessibilityNode:
         self.is_focused = is_focused
         self.supported_patterns = supported_patterns or []
         self.raw_control = raw_control
+        self.hwnd = int(hwnd or 0)
+        self.runtime_id = tuple(runtime_id or ())
+        self.is_offscreen = bool(is_offscreen)
 
     @property
     def left(self) -> int:
@@ -106,13 +139,18 @@ class AccessibilityNode:
             },
             "enabled": self.is_enabled,
             "focused": self.is_focused,
+            "offscreen": self.is_offscreen,
             "patterns": self.supported_patterns,
         }
 
     def format_line(self, indent: int = 0) -> str:
         """生成簡潔、高語義的 LLM 提示字串"""
-        parts = [f"{'  ' * indent}[{self.node_id}] {self.control_type}: '{self.name}'"] if self.name else [f"{'  ' * indent}[{self.node_id}] {self.control_type}"]
-        
+        parts = (
+            [f"{'  ' * indent}[{self.node_id}] {self.control_type}: '{self.name}'"]
+            if self.name
+            else [f"{'  ' * indent}[{self.node_id}] {self.control_type}"]
+        )
+
         extras = []
         if self.automation_id:
             extras.append(f"AutoId={self.automation_id}")
@@ -121,10 +159,11 @@ class AccessibilityNode:
             extras.append(f"Val='{val_display}'")
         if self.is_focused:
             extras.append("FOCUSED")
+        if self.is_offscreen:
+            extras.append("OFFSCREEN")
         if not self.is_enabled:
             extras.append("DISABLED")
 
-        # 座標與尺寸
         w, h = self.width, self.height
         cx, cy = self.center_point
         extras.append(f"pos=({cx},{cy}) {w}x{h}")
@@ -137,22 +176,91 @@ class AccessibilityNode:
 class AccessibilityEngine:
     """
     作業系統無障礙自動化引擎 (OS Accessibility Automation Engine)
-    封裝 Windows UI Automation Core 核心操作，支援無障礙樹檢索、原生 Pattern 調用與座標映射。
+    封裝 Windows UI Automation Core 核心操作，支援 BFS 結構樹、跨執行緒自癒重綁與原生 Pattern 調用。
     """
 
-    # 值得向 LLM 呈現的核心控制項類型
     SIGNIFICANT_TYPES = {
         "Button", "Edit", "Document", "Text", "CheckBox", "RadioButton",
         "ComboBox", "MenuItem", "TabItem", "TreeItem", "ListItem",
-        "Hyperlink", "Slider", "ToolBar", "Window", "Group", "Pane",
+        "Hyperlink", "Slider", "ToolBar", "SplitButton", "Window", "Group", "Pane",
     }
 
-    # 需要優先保留其子項目的容器類型
     CONTAINER_TYPES = {"Window", "Pane", "Group", "Tab", "Tree", "List", "ToolBar", "MenuBar"}
 
     def __init__(self):
         self._cached_nodes: Dict[str, AccessibilityNode] = {}
         self._last_hwnd: int = 0
+        # 穩定編號：同一個視窗裡的同一個元件，每次讀樹（含篩選搜尋）都拿到同一個 #編號。
+        # 否則模型拿上一次的編號去按，可能按到完全不同的元件（例如標題列的「關閉」）。
+        self._stable_ids: Dict[int, Dict[str, Any]] = {}
+
+    def stable_node_id(self, hwnd: int, runtime_id: Tuple[int, ...], control_type: str, name: str,
+                       automation_id: str, used: set) -> str:
+        """依 UIA RuntimeId（元件存在期間不變）給編號；拿不到時用「類型＋名稱＋AutomationId」。
+        同一次讀樹裡不重複（used）；新元件接著往後編，舊編號不會被別的元件拿走。"""
+        reg = self._stable_ids.setdefault(int(hwnd or 0), {"next": 0, "map": {}})
+        if len(self._stable_ids) > 40:   # 只記最近的幾十個視窗
+            for k in list(self._stable_ids)[:-40]:
+                self._stable_ids.pop(k, None)
+        key = ("rt",) + tuple(runtime_id) if runtime_id else ("sig", control_type, name, automation_id)
+        nid = reg["map"].get(key)
+        if nid is None or nid in used:
+            reg["next"] += 1
+            nid = f"#{reg['next']}"
+            if key not in reg["map"]:
+                reg["map"][key] = nid
+        used.add(nid)
+        return nid
+
+    @staticmethod
+    def _node_pid(node) -> int:
+        try:
+            import win32process
+            return int(win32process.GetWindowThreadProcessId(int(node.hwnd or 0))[1])
+        except Exception:
+            return 0
+
+    def _process_popup_windows(self, node) -> set:
+        """同一個程式目前看得到的頂層視窗（用來找展開後新跳出的選單）。"""
+        pid = self._node_pid(node)
+        out: set = set()
+        if not pid:
+            return out
+        try:
+            import win32process
+
+            def cb(h, _):
+                try:
+                    if win32gui.IsWindowVisible(h) and win32process.GetWindowThreadProcessId(h)[1] == pid:
+                        out.add(int(h))
+                except Exception:
+                    pass
+                return True
+            win32gui.EnumWindows(cb, None)
+        except Exception:
+            pass
+        return out
+
+    def _describe_new_popups(self, node, before: set) -> str:
+        """展開選單後新跳出的視窗：讀出裡面的選單項目（附穩定編號），併入目前的元件清單，讓模型直接按。"""
+        new = [h for h in self._process_popup_windows(node) if h not in before]
+        if not new:
+            return ""
+        keep = dict(self._cached_nodes)
+        keep_hwnd = self._last_hwnd
+        lines: List[str] = []
+        for h in new[:3]:
+            try:
+                res = self.dump_window_tree(h, 6, 60)
+            except Exception:
+                continue
+            text = res[0] if isinstance(res, tuple) else str(res)
+            lines += [ln.strip() for ln in text.splitlines()
+                      if ln.strip().startswith("[#") and ("MenuItem" in ln or "Button" in ln or "CheckBox" in ln)]
+            keep.update(self._cached_nodes)
+        self._cached_nodes = keep          # 主視窗的元件編號照樣可用
+        self._last_hwnd = keep_hwnd
+        return "\n".join(lines[:40])
 
     @contextmanager
     def com_initialized(self):
@@ -175,98 +283,287 @@ class AccessibilityEngine:
     def is_available(self) -> bool:
         return UIA_AVAILABLE
 
+    @staticmethod
+    def _is_control_alive(ctrl: Any) -> bool:
+        """檢查快取之 COM Control 實例在目前執行緒是否仍有效（避免跨 STA apartment 失效）。"""
+        if ctrl is None:
+            return False
+        if not hasattr(type(ctrl), "ControlTypeName") and "ControlTypeName" not in getattr(ctrl, "__dict__", {}):
+            # 鴨子型別測試替身或輕量物件未定義 ControlTypeName 屬性時，視為有效實例
+            return True
+        try:
+            _ = ctrl.ControlTypeName
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _extract_rect_tuple(rect: Any) -> Optional[Tuple[int, int, int, int]]:
+        try:
+            if hasattr(rect, "left"):
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+            if len(rect) >= 4:
+                return (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        except Exception:
+            pass
+        return None
+
+    def resolve_live_control(self, node: AccessibilityNode, max_search_nodes: int = 350) -> Any:
+        """
+        自癒重綁 (Self-Healing COM Rebind)：
+        若快取的 `node.raw_control` 因跨執行緒 COM 卸載或介面局部重繪而失效，
+        自動於目前 COM 執行緒以 `RuntimeId` -> `AutomationId` -> `(ControlType, Name)` -> `ControlFromPoint`
+        重新解析活體元件並同步最新座標。
+        """
+        ctrl = node.raw_control
+        if self._is_control_alive(ctrl):
+            return ctrl
+        if not UIA_AVAILABLE:
+            return ctrl
+
+        target_hwnd = int(node.hwnd or self._last_hwnd or 0)
+        want_rid = tuple(node.runtime_id or ())
+        want_aid = (node.automation_id or "").strip().lower()
+        want_name = (node.name or "").strip().lower()
+        want_type = (node.control_type or "").strip().lower()
+
+        best_ctrl = None
+        best_score = -1
+
+        if target_hwnd and win32gui.IsWindow(target_hwnd):
+            try:
+                root = auto.ControlFromHandle(target_hwnd)
+                if root is not None:
+                    q = deque([(root, 0)])
+                    visited = 0
+                    while q and visited < max_search_nodes:
+                        cur, depth = q.popleft()
+                        visited += 1
+                        try:
+                            if want_rid:
+                                cur_rid = cur.GetRuntimeId()
+                                if cur_rid and tuple(int(x) for x in cur_rid) == want_rid:
+                                    best_ctrl = cur
+                                    best_score = 100
+                                    break
+                            cur_type = (cur.ControlTypeName or "").replace("Control", "").strip().lower()
+                            cur_aid = (cur.AutomationId or "").strip().lower()
+                            cur_name = (cur.Name or "").strip().lower()
+                            score = 0
+                            if want_aid and cur_aid == want_aid:
+                                score += 60
+                            if want_name and cur_name == want_name:
+                                score += 30
+                            elif want_name and want_name in cur_name:
+                                score += 15
+                            if want_type and cur_type == want_type:
+                                score += 10
+                            if score > best_score and score >= 35:
+                                best_score = score
+                                best_ctrl = cur
+                                if score >= 90:
+                                    break
+                            if depth < 14:
+                                for ch in (cur.GetChildren() or []):
+                                    q.append((ch, depth + 1))
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+
+        if best_ctrl is None and node.width > 0 and node.height > 0:
+            try:
+                cx, cy = node.center_point
+                pt_ctrl = auto.ControlFromPoint(cx, cy)
+                if self._is_control_alive(pt_ctrl):
+                    best_ctrl = pt_ctrl
+            except Exception:
+                pass
+
+        if best_ctrl is not None:
+            node.raw_control = best_ctrl
+            try:
+                new_rect = self._extract_rect_tuple(best_ctrl.BoundingRectangle)
+                if new_rect and (new_rect[2] > new_rect[0] and new_rect[3] > new_rect[1]):
+                    node.rect = new_rect
+            except Exception:
+                pass
+            return best_ctrl
+        return ctrl
+
+    def ensure_onscreen(self, ctrl: Any, node: Optional[AccessibilityNode] = None) -> bool:
+        """若目標控制項位於捲軸可視區外 (`IsOffscreen`)，自動呼叫 `ScrollItemPattern.ScrollIntoView()` 並更新座標。"""
+        if ctrl is None:
+            return False
+        offscreen = bool(getattr(node, "is_offscreen", False))
+        if not offscreen:
+            try:
+                offscreen = bool(ctrl.IsOffscreen)
+            except Exception:
+                offscreen = False
+        if not offscreen:
+            return True
+        try:
+            scroll_pat = ctrl.GetScrollItemPattern() if hasattr(ctrl, "GetScrollItemPattern") else None
+            if scroll_pat:
+                scroll_pat.ScrollIntoView()
+                time.sleep(0.06)
+                if node is not None:
+                    node.is_offscreen = False
+                    new_rect = self._extract_rect_tuple(ctrl.BoundingRectangle)
+                    if new_rect and (new_rect[2] > new_rect[0] and new_rect[3] > new_rect[1]):
+                        node.rect = new_rect
+                return True
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def try_expand_collapse(ctrl: Any) -> Optional[str]:
+        """針對下拉式選單、折疊區段、樹狀展開節點嘗試原生 `ExpandCollapsePattern`。"""
+        if ctrl is None or not hasattr(ctrl, "GetExpandCollapsePattern"):
+            return None
+        try:
+            ec = ctrl.GetExpandCollapsePattern()
+            if not ec:
+                return None
+            state = int(getattr(ec, "ExpandCollapseState", 0))
+            if state == 3:
+                return None
+            if state == 1:
+                ec.Collapse()
+                return "native_collapse"
+            ec.Expand()
+            return "native_expand"
+        except Exception:
+            return None
+
     def dump_window_tree(
         self,
         hwnd: int = 0,
         max_depth: int = 6,
         max_nodes: int = 100,
+        query: str = "",
     ) -> Tuple[str, Dict[str, Any]]:
         """
-        掃描指定視窗的無障礙結構樹，回傳給 Agent 閱讀的高語意純文字，以及節點查找字典。
-        代替原本的「純圖片截圖」分析！
+        以 BFS 廣度優先掃描指定視窗的無障礙結構樹，避免深層子樹獨佔節點配額，
+        同時記錄穩定指紋 (`runtime_id`, `hwnd`, `is_offscreen`) 供後續自癒重綁與自動捲動。
+
+        query：只列出名稱／值／AutomationId 含有其中任一關鍵字的元件（以空白或 | 分隔），
+        並且搜尋整棵樹（不受 max_depth 限制），用來找藏在深層、平常列不到的元件。
         """
+        import re as _re
+        raw_terms = [t for t in _re.split(r"[\s|,，、]+", str(query or "")) if t.strip()]
+        terms = [t for t in (search_norm(t) for t in raw_terms) if t]
+        near: List[Tuple[float, int, Dict[str, Any]]] = []   # 找不到時給「最接近的元件」
         if not UIA_AVAILABLE:
             return "系統未就緒：缺少 uiautomation 函式庫支援。", {}
 
         self._cached_nodes.clear()
-        self._last_hwnd = hwnd
+        self._last_hwnd = int(hwnd or 0)
 
         with self.com_initialized():
             try:
-                if hwnd != 0 and win32gui.IsWindow(hwnd):
-                    win_title = (win32gui.GetWindowText(hwnd) or "視窗").strip()
-                    root_ctrl = auto.ControlFromHandle(hwnd)
+                target_hwnd = int(hwnd or 0)
+                if target_hwnd != 0 and win32gui.IsWindow(target_hwnd):
+                    win_title = (win32gui.GetWindowText(target_hwnd) or "視窗").strip()
+                    root_ctrl = auto.ControlFromHandle(target_hwnd)
                 else:
-                    hwnd = 0
-                    win_title = "目前焦點視窗 / 全螢幕"
-                    root_ctrl = auto.GetFocusedControl()
-                    if not root_ctrl or root_ctrl.ControlTypeName == "RootControl":
-                        fg_hwnd = win32gui.GetForegroundWindow()
-                        if fg_hwnd and win32gui.IsWindow(fg_hwnd):
-                            root_ctrl = auto.ControlFromHandle(fg_hwnd)
-                            win_title = win32gui.GetWindowText(fg_hwnd) or "前景視窗"
-                        else:
-                            root_ctrl = auto.GetRootControl()
+                    fg_hwnd = win32gui.GetForegroundWindow()
+                    if fg_hwnd and win32gui.IsWindow(fg_hwnd):
+                        target_hwnd = int(fg_hwnd)
+                        self._last_hwnd = target_hwnd
+                        root_ctrl = auto.ControlFromHandle(target_hwnd)
+                        win_title = win32gui.GetWindowText(target_hwnd) or "前景視窗"
+                    else:
+                        win_title = "目前焦點視窗 / 全螢幕"
+                        root_ctrl = auto.GetFocusedControl() or auto.GetRootControl()
 
                 if not root_ctrl:
-                    return f"無法取得視窗 (HWND: {hwnd}) 的無障礙控制項物件。", {}
+                    return f"無法取得視窗 (HWND: {target_hwnd}) 的無障礙控制項物件。", {}
 
                 lines: List[str] = [
-                    f"=== 視窗無障礙語意樹 (Accessibility UI Tree) ===",
-                    f"目標視窗: {win_title} (HWND: {hwnd})",
-                    f"說明: 括號前標籤如 [#1], [#2] 為元素 ID，可直接調用 ui_invoke 或 ui_type 操作。",
-                    "--------------------------------------------------"
+                    "=== 視窗無障礙語意樹 (Accessibility UI Tree) ===",
+                    f"目標視窗: {win_title} (HWND: {target_hwnd})",
+                    "說明: 括號前標籤如 [#1], [#2] 為元素 ID，可直接調用 ui_invoke 或 ui_type 操作。",
+                    "--------------------------------------------------",
                 ]
 
-                node_counter = [0]
+                node_counter = 0
+                used_ids: set = set()
                 nodes_dict: Dict[str, AccessibilityNode] = {}
+                queue = deque([(root_ctrl, 0, 0)])
+                visited_raw = 0
+                max_raw_visit = max(int(max_nodes or 100) * 8, 800)
+                if terms:   # 搜尋模式：走遍整棵樹找符合名稱的元件
+                    max_depth = 24
+                    max_raw_visit = 6000
+                    lines.append(f"搜尋條件：名稱／值含有「{' | '.join(raw_terms)}」的元件（已搜尋整棵樹；"
+                                 "比對時忽略空白、大小寫、全形半形與看不見的字元）")
 
-                def _traverse(ctrl: Any, depth: int):
-                    if node_counter[0] >= max_nodes or depth > max_depth:
-                        return
+                while queue and node_counter < max_nodes and visited_raw < max_raw_visit:
+                    ctrl, logical_depth, raw_depth = queue.popleft()
+                    visited_raw += 1
+                    if logical_depth > max_depth or raw_depth > 24:
+                        continue
 
                     try:
-                        c_type = ctrl.ControlTypeName
+                        c_type = ctrl.ControlTypeName or "Unknown"
                         if c_type.endswith("Control"):
                             c_type = c_type[:-7]
-                        name = ctrl.Name
-                        rect = ctrl.BoundingRectangle
-                        w = rect.width() if hasattr(rect, "width") else (rect[2] - rect[0] if len(rect) >= 4 else 0)
-                        h = rect.height() if hasattr(rect, "height") else (rect[3] - rect[1] if len(rect) >= 4 else 0)
+                        name = (ctrl.Name or "").strip()
+                        rect_tuple = self._extract_rect_tuple(ctrl.BoundingRectangle) or (0, 0, 0, 0)
+                        w = rect_tuple[2] - rect_tuple[0]
+                        h = rect_tuple[3] - rect_tuple[1]
 
-                        if w <= 0 or h <= 0:
-                            return
+                        is_offscreen = False
+                        try:
+                            is_offscreen = bool(ctrl.IsOffscreen)
+                        except Exception:
+                            pass
+
+                        if (w <= 0 or h <= 0) and not is_offscreen:
+                            continue
 
                         patterns = []
                         val = ""
                         try:
-                            if hasattr(ctrl, "GetLegacyIAccessiblePattern") and ctrl.GetLegacyIAccessiblePattern():
-                                val = ctrl.GetLegacyIAccessiblePattern().Value or ""
+                            lp = ctrl.GetLegacyIAccessiblePattern() if hasattr(ctrl, "GetLegacyIAccessiblePattern") else None
+                            if lp:
+                                val = lp.Value or ""
                         except Exception:
                             pass
-
                         try:
-                            if hasattr(ctrl, "GetValuePattern") and ctrl.GetValuePattern():
-                                val = ctrl.GetValuePattern().Value or val
+                            vp = ctrl.GetValuePattern() if hasattr(ctrl, "GetValuePattern") else None
+                            if vp:
+                                val = vp.Value or val
                                 patterns.append("Value")
                         except Exception:
                             pass
-
-                        try:
-                            if hasattr(ctrl, "GetInvokePattern") and ctrl.GetInvokePattern():
-                                patterns.append("Invoke")
-                        except Exception:
-                            pass
-
-                        try:
-                            if hasattr(ctrl, "GetTogglePattern") and ctrl.GetTogglePattern():
-                                patterns.append("Toggle")
-                        except Exception:
-                            pass
+                        for pat_method, pat_label in (
+                            ("GetInvokePattern", "Invoke"),
+                            ("GetTogglePattern", "Toggle"),
+                            ("GetSelectionItemPattern", "Select"),
+                            ("GetExpandCollapsePattern", "ExpandCollapse"),
+                            ("GetScrollItemPattern", "ScrollItem"),
+                        ):
+                            try:
+                                if hasattr(ctrl, pat_method) and getattr(ctrl, pat_method)():
+                                    patterns.append(pat_label)
+                            except Exception:
+                                pass
 
                         auto_id = ""
                         try:
-                            auto_id = ctrl.AutomationId or ""
+                            auto_id = (ctrl.AutomationId or "").strip()
+                        except Exception:
+                            pass
+
+                        runtime_id: Tuple[int, ...] = ()
+                        try:
+                            rid = ctrl.GetRuntimeId()
+                            if rid:
+                                runtime_id = tuple(int(x) for x in rid)
                         except Exception:
                             pass
 
@@ -282,19 +579,40 @@ class AccessibilityEngine:
                         except Exception:
                             pass
 
-                        rect_tuple = (rect.left, rect.top, rect.right, rect.bottom) if hasattr(rect, "left") else (rect[0], rect[1], rect[2], rect[3])
-
+                        is_empty_container = (
+                            c_type in ("Group", "Pane", "Custom", "Window")
+                            and not name and not val and not patterns and not is_focused
+                        )
                         is_significant = (
-                            c_type in self.SIGNIFICANT_TYPES
-                            or bool(name)
-                            or bool(val)
-                            or bool(patterns)
-                            or is_focused
+                            not is_empty_container
+                            and (
+                                c_type in self.SIGNIFICANT_TYPES
+                                or bool(name)
+                                or bool(val)
+                                or bool(patterns)
+                                or is_focused
+                            )
                         )
 
-                        if is_significant or depth == 0:
-                            node_counter[0] += 1
-                            node_id = f"#{node_counter[0]}"
+                        if terms:
+                            hay = search_norm(f"{name}\n{val}\n{auto_id}")
+                            emit = is_significant and any(t in hay for t in terms)
+                            if not emit and is_significant and (name or val):
+                                score = max(fuzzy_score(t, search_norm(name or val)) for t in terms)
+                                if score >= 0.33:
+                                    near.append((score, len(near), dict(
+                                        name=name, control_type=c_type, automation_id=auto_id, rect=rect_tuple,
+                                        value=val, is_enabled=is_enabled, is_visible=not is_offscreen,
+                                        is_focused=is_focused, supported_patterns=patterns, raw_control=ctrl,
+                                        hwnd=target_hwnd, runtime_id=runtime_id, is_offscreen=is_offscreen)))
+                                    if len(near) > 60:
+                                        near.sort(key=lambda x: (-x[0], x[1]))
+                                        del near[12:]
+                        else:
+                            emit = is_significant or raw_depth == 0
+                        if emit:
+                            node_counter += 1
+                            node_id = self.stable_node_id(target_hwnd, runtime_id, c_type, name, auto_id, used_ids)
                             node = AccessibilityNode(
                                 node_id=node_id,
                                 name=name,
@@ -303,25 +621,47 @@ class AccessibilityEngine:
                                 rect=rect_tuple,
                                 value=val,
                                 is_enabled=is_enabled,
-                                is_visible=True,
+                                is_visible=not is_offscreen,
                                 is_focused=is_focused,
                                 supported_patterns=patterns,
                                 raw_control=ctrl,
+                                hwnd=target_hwnd,
+                                runtime_id=runtime_id,
+                                is_offscreen=is_offscreen,
                             )
                             nodes_dict[node_id] = node
-                            lines.append(node.format_line(indent=depth))
+                            lines.append(node.format_line(indent=min(logical_depth, 8)))
 
-                        children = ctrl.GetChildren()
-                        for child in children:
-                            _traverse(child, depth + 1)
+                        next_logical = logical_depth if is_empty_container else (logical_depth + 1)
+                        if next_logical <= max_depth and raw_depth < 24:
+                            for child in (ctrl.GetChildren() or []):
+                                queue.append((child, next_logical, raw_depth + 1))
                     except Exception:
                         pass
 
-                _traverse(root_ctrl, 0)
                 self._cached_nodes = nodes_dict
 
-                if len(nodes_dict) == 0:
+                if terms and len(nodes_dict) == 0:
+                    lines.append(f"(整棵樹裡沒有完全符合「{' | '.join(raw_terms)}」的元件)")
+                    near.sort(key=lambda x: (-x[0], x[1]))
+                    if near:
+                        lines.append("最接近的元件（字面相似，請自己判斷是不是要找的東西）：")
+                        for _score, _i, kw in near[:8]:
+                            node_counter += 1
+                            node = AccessibilityNode(node_id=self.stable_node_id(
+                                target_hwnd, kw.get("runtime_id") or (), kw.get("control_type", ""),
+                                kw.get("name", ""), kw.get("automation_id", ""), used_ids), **kw)
+                            nodes_dict[node.node_id] = node
+                            lines.append(node.format_line(indent=1))
+                        self._cached_nodes = nodes_dict
+                    lines.append("(畫面上不一定有這個字眼：建議不帶 query 看整頁有哪些區塊、標題、清單，"
+                                 "從結構判斷目標在哪裡；或先展開／點進對應的選單、分頁再找)")
+                elif len(nodes_dict) == 0:
                     lines.append("(此視窗未暴露標準無障礙元素，可能為純 GPU/DirectX 自繪視窗)")
+                elif not terms and queue and (node_counter >= max_nodes or visited_raw >= max_raw_visit):
+                    lines.append(f"(只列出前 {node_counter} 個元件，還有元件沒列出。要找特定按鈕或選項，"
+                                 "請帶 query 參數用名稱搜尋整棵樹，例如 {\"query\": \"儲存\"}，"
+                                 "再用回傳的 #ID 呼叫 ui_invoke，比猜座標點擊可靠)")
 
                 return "\n".join(lines), {k: v.to_dict() for k, v in nodes_dict.items()}
 
@@ -357,18 +697,107 @@ class AccessibilityEngine:
 
     def invoke_element_by_id(self, element_id: str) -> Dict[str, Any]:
         """
-        利用 Windows 原生 InvokePattern 直接點擊觸發目標按鈕！
-        零滑鼠移動、零畫面遮擋干擾、極速執行。
+        利用 Windows 原生 InvokePattern / TogglePattern / SelectionItemPattern / ExpandCollapsePattern
+        直接觸發目標元件，並內建跨執行緒 COM 自癒重綁與捲軸外自動 ScrollIntoView。
         """
         node = self._find_node_by_id_or_name(element_id)
         if not node:
             return {"ok": False, "error": f"找不到無障礙元素：[{element_id}]，請先執行 inspect_accessibility_tree 更新元件清單。"}
 
-        ctrl = node.raw_control
-        if not ctrl:
-            return {"ok": False, "error": f"節點 [{element_id}] 缺少原始控制項實例。"}
-
         with self.com_initialized():
+            ctrl = self.resolve_live_control(node)
+            if not ctrl:
+                return {"ok": False, "error": f"節點 [{element_id}] 缺少原始控制項實例。"}
+            self.ensure_onscreen(ctrl, node)
+
+            # -1. 數值類元件（微調框、滑桿、捲軸、進度條）：「按」它沒有意義，退回點擊中心還可能改到數值。
+            #     人只是看值：直接回報目前的值，不做任何動作；真的要改請用 ui_type 填入新值。
+            if str(node.control_type or "").replace("Control", "") in ("Spinner", "Slider", "ScrollBar", "ProgressBar"):
+                cur = node.value
+                try:
+                    vp = ctrl.GetValuePattern()
+                    cur = (vp.Value if vp else "") or cur
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "action": "no_action_value_control",
+                    "element_id": node.node_id,
+                    "name": node.name,
+                    "value": cur,
+                    "error": (f"[{node.name or node.control_type}] 是調整數值的欄位，目前的值是「{cur}」。"
+                              "要讀值不需要按它，這次沒有做任何動作（避免改到設定）；使用者要求修改時才用 ui_type 填入新值。"),
+                }
+
+            # 0. 分頁／清單／樹狀項目：人是「選取」它。有些框架（例如 Qt 的分頁）宣稱支援 Invoke，
+            #    但呼叫後畫面不會切換，所以這類元素先用 SelectionItemPattern
+            if str(node.control_type or "").replace("Control", "") in ("TabItem", "ListItem", "TreeItem", "DataItem"):
+                try:
+                    sel_first = ctrl.GetSelectionItemPattern()
+                    if sel_first:
+                        sel_first.Select()
+                        return {
+                            "ok": True,
+                            "action": "native_select",
+                            "element_id": node.node_id,
+                            "name": node.name,
+                            "type": node.control_type,
+                            "message": f"已選取 [{node.name or node.control_type}]（分頁／項目用「選取」切換）。",
+                        }
+                except Exception as e:
+                    logging.debug(f"SelectionItemPattern（優先）失敗: {e}")
+
+            # 0b. 會展開的選單項目（例如選單列的「說明」）：用 ExpandCollapse 打開。
+            #     Qt 等框架對選單列項目呼叫 Invoke 會回報成功，但選單根本沒打開。
+            if str(node.control_type or "").replace("Control", "") == "MenuItem":
+                try:
+                    ec = ctrl.GetExpandCollapsePattern()
+                    state = int(getattr(ec, "ExpandCollapseState", 3)) if ec else 3
+                    if ec and state == 1:   # 已展開 → 再按一次就是收起（和以前的切換行為一致）
+                        ec.Collapse()
+                        return {
+                            "ok": True, "action": "native_collapse", "element_id": node.node_id,
+                            "name": node.name, "type": node.control_type,
+                            "message": f"已收起選單 [{node.name}]。",
+                        }
+                    if ec and state != 3:   # 3 = LeafNode（沒有子選單的項目，照常 Invoke）
+                        before = self._process_popup_windows(node)
+                        ec.Expand()
+                        time.sleep(0.4)
+                        items = self._describe_new_popups(node, before)
+                        return {
+                            "ok": True,
+                            "action": "native_expand",
+                            "element_id": node.node_id,
+                            "name": node.name,
+                            "type": node.control_type,
+                            "message": (f"已展開選單 [{node.name}]。" + (f"選單裡的項目：\n{items}\n可直接用 ui_invoke 按其中一項。"
+                                        if items else "（沒讀到彈出選單的項目，可用 inspect_accessibility_tree 再讀一次）")),
+                        }
+                except Exception as e:
+                    logging.debug(f"ExpandCollapsePattern 失敗: {e}")
+                # 選單裡的最終項目（例如「關於」）：像人一樣「點」它。用 UIA Invoke 時，若它開的是對話框，
+                # 程式會在處理 Invoke 的當下一直等對話框關掉，整個程式的無障礙介面都會逾時、讀不到對話框內容。
+                # 實體點擊會立刻返回，對話框也讀得到。
+                try:
+                    cx, cy = node.center_point
+                    if node.width > 0 and node.height > 0:
+                        from .desktop_input import real_input
+                        with real_input():
+                            ctrl.Click(simulateMove=False)
+                        time.sleep(0.4)
+                        return {
+                            "ok": True,
+                            "action": "menu_click",
+                            "element_id": node.node_id,
+                            "name": node.name,
+                            "coords": (cx, cy),
+                            "message": (f"已點選選單項目 [{node.name}]。如果它會開對話框，"
+                                        "請用 list_windows 找新視窗，再用 inspect_accessibility_tree 讀內容。"),
+                        }
+                except Exception as e:
+                    logging.debug(f"選單項目點擊失敗，改用 Invoke: {e}")
+
             # 1. 優先嘗試 InvokePattern (原生按鈕點擊)
             try:
                 invoke_pat = ctrl.GetInvokePattern()
@@ -417,10 +846,24 @@ class AccessibilityEngine:
             except Exception as e:
                 logging.debug(f"SelectionItemPattern 失敗: {e}")
 
-            # 4. 若控制項未實作原生 Action Pattern，退回以無障礙精確座標點擊中心 (誤差為 0)
+            # 4. 嘗試 ExpandCollapsePattern (折疊區段 / 下拉選單)
+            ec_action = self.try_expand_collapse(ctrl)
+            if ec_action:
+                return {
+                    "ok": True,
+                    "action": ec_action,
+                    "element_id": node.node_id,
+                    "name": node.name,
+                    "type": node.control_type,
+                    "message": f"已成功以無障礙原生 ExpandCollapsePattern 切換 [{node.name or node.control_type}]！",
+                }
+
+            # 5. 若控制項未實作原生 Action Pattern，退回以無障礙精確座標點擊中心 (誤差為 0)
             cx, cy = node.center_point
             try:
-                ctrl.Click(simulateMove=False)
+                from .desktop_input import real_input
+                with real_input():   # 實體點擊：多代理時跟其他代理輪流用滑鼠
+                    ctrl.Click(simulateMove=False)
                 return {
                     "ok": True,
                     "action": "uia_click",
@@ -434,18 +877,18 @@ class AccessibilityEngine:
 
     def set_element_value_by_id(self, element_id: str, value: str) -> Dict[str, Any]:
         """
-        利用 Windows 原生 ValuePattern 直接填入文字，代替模擬鍵盤打字！
-        毫秒級無損完成，不受輸入法、打字速度或焦點切換影響。
+        利用 Windows 原生 ValuePattern 直接填入文字，內建跨執行緒 COM 自癒重綁與自動捲動進視口。
         """
         node = self._find_node_by_id_or_name(element_id)
         if not node:
             return {"ok": False, "error": f"找不到無障礙元素：[{element_id}]"}
 
-        ctrl = node.raw_control
-        if not ctrl:
-            return {"ok": False, "error": f"節點 [{element_id}] 缺少原始控制項實例。"}
-
         with self.com_initialized():
+            ctrl = self.resolve_live_control(node)
+            if not ctrl:
+                return {"ok": False, "error": f"節點 [{element_id}] 缺少原始控制項實例。"}
+            self.ensure_onscreen(ctrl, node)
+
             # 1. 優先原生 ValuePattern
             try:
                 val_pat = ctrl.GetValuePattern()
@@ -464,9 +907,11 @@ class AccessibilityEngine:
 
             # 2. 次選：先聚焦，再使用 SendKeys
             try:
-                ctrl.SetFocus()
-                time.sleep(0.05)
-                ctrl.SendKeys(value)
+                from .desktop_input import real_input
+                with real_input():   # 實體打字（要搶焦點）：多代理時跟其他代理輪流用鍵盤
+                    ctrl.SetFocus()
+                    time.sleep(0.05)
+                    ctrl.SendKeys(value)
                 return {
                     "ok": True,
                     "action": "uia_sendkeys",
@@ -487,13 +932,12 @@ class AccessibilityEngine:
         if not node:
             return {"ok": False, "error": f"找不到元素 [{element_id}]"}
 
-        ctrl = node.raw_control
-        if not ctrl:
-            return {"ok": False, "error": f"缺少原始控制項實例"}
-
         with self.com_initialized():
+            ctrl = self.resolve_live_control(node)
+            if not ctrl:
+                return {"ok": False, "error": "缺少原始控制項實例"}
+
             text_content = ""
-            # 嘗試 TextPattern (Word, 瀏覽器, 編輯器)
             try:
                 txt_pat = ctrl.GetTextPattern()
                 if txt_pat:
@@ -501,7 +945,6 @@ class AccessibilityEngine:
             except Exception:
                 pass
 
-            # 嘗試 ValuePattern
             if not text_content:
                 try:
                     val_pat = ctrl.GetValuePattern()
@@ -510,7 +953,6 @@ class AccessibilityEngine:
                 except Exception:
                     pass
 
-            # 嘗試 Name
             if not text_content:
                 text_content = ctrl.Name or ""
 

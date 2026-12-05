@@ -32,7 +32,7 @@ Syntra uses or optionally integrates the following third-party open-source proje
 ---
 
 ## 3. Architectural References
-- **Pathways Single-Controller Asynchronous DAG Orchestration** (`core/pathways_orchestrator.py`): Inspired by Google's Pathways single-controller architecture concepts (https://developers.googleblog.com/en/what-is-pathways-single-controller-training-for-large-models/).
+- **Pathways Single-Controller Asynchronous DAG Orchestration** (`PathwaysOrchestrator` in `core/task_orchestrator.py`): Inspired by Google's Pathways single-controller architecture concepts (https://developers.googleblog.com/en/what-is-pathways-single-controller-training-for-large-models/).
 
 ---
 
@@ -42,3 +42,9 @@ For components licensed under the Apache License, Version 2.0 (including `chrome
     http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+---
+
+## Proprietary / Closed-Source DLC Notice
+The core Syntra Agent repository is open-sourced under the MIT License (see `LICENSE`).
+Separate official paid/encrypted DLC modules (including advanced security/antivirus/CDR/kernel-driver modules and specialized coding/architect DLCs) are **closed-source, proprietary software** distributed separately and governed by their own commercial license terms; they are excluded from the MIT open-source repository.

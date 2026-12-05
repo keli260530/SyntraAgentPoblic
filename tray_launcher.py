@@ -23,31 +23,35 @@ def is_server_running() -> bool:
 
 def open_gemini_app_window():
     """
-    以獨立桌面應用程式視窗模式 (--app) 開啟自製 Gemini 問答介面，
-    若找不到 Edge / Chrome 則退回系統預設瀏覽器。
+    以獨立桌面應用程式視窗模式 (--app) 開啟自製 Syntra 介面，
+    動態偵測本機 Edge / Chrome；若找不到則退回系統預設瀏覽器。
     """
-    candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
-    ]
-    for browser_exe in candidates:
-        if os.path.exists(browser_exe):
-            try:
-                subprocess.Popen(
-                    [
-                        browser_exe,
-                        f"--app={APP_URL}",
-                        "--window-size=1360,860",
-                    ],
-                    creationflags=subprocess.DETACHED_PROCESS if hasattr(subprocess, "DETACHED_PROCESS") else 0,
-                )
-                return
-            except Exception:
-                continue
+    from core import runtime_paths as _rp
+
+    browser_path = _rp.find_executable(
+        exe_names=("msedge.exe", "chrome.exe"),
+        program_files_subpaths=(
+            "Microsoft/Edge/Application/msedge.exe",
+            "Google/Chrome/Application/chrome.exe",
+        ),
+        local_appdata_subpaths=(
+            "Microsoft/Edge/Application/msedge.exe",
+            "Google/Chrome/Application/chrome.exe",
+        ),
+    )
+    if browser_path is not None:
+        try:
+            subprocess.Popen(
+                [
+                    str(browser_path),
+                    f"--app={APP_URL}",
+                    "--window-size=1360,860",
+                ],
+                creationflags=subprocess.DETACHED_PROCESS if hasattr(subprocess, "DETACHED_PROCESS") else 0,
+            )
+            return
+        except Exception:
+            pass
 
     webbrowser.open(APP_URL)
 
@@ -79,7 +83,8 @@ def run_tray_app(open_window_immediately: bool = False):
         from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
         from PyQt5.QtWidgets import QAction, QApplication, QMenu, QSystemTrayIcon
 
-        log_file = Path(__file__).resolve().parent / "data" / "launcher_debug.log"
+        from core.user_data_vault import user_vault
+        log_file = user_vault.log_file("launcher_debug.log")
         with log_file.open("a", encoding="utf-8") as f:
             f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] PyQt5 imported successfully\n")
 
@@ -164,7 +169,8 @@ def run_tray_app(open_window_immediately: bool = False):
 def main():
     base_dir = Path(__file__).resolve().parent
     os.chdir(base_dir)
-    log_file = base_dir / "data" / "launcher_debug.log"
+    from core.user_data_vault import user_vault
+    log_file = user_vault.log_file("launcher_debug.log")
     log_file.parent.mkdir(parents=True, exist_ok=True)
     try:
         with log_file.open("a", encoding="utf-8") as f:

@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 ALLOW, ASK, DENY = "allow", "ask", "deny"
@@ -41,14 +43,18 @@ GOOGLE_SCOPE_OPTIONS: List[Tuple[str, str, str, str, Tuple[str, ...]]] = [
 # ---------------------------------------------------------------------------
 AGENT_PERMISSION_CATEGORIES: List[Tuple[str, str, str, str, Tuple[str, ...]]] = [
     ("shell", "執行指令與程式", "在終端機、Linux 環境或技能腳本中執行指令（破壞性指令仍會依執行模式另外詢問）", ALLOW,
-     ("run_background_shell", "run_linux_shell", "run_skill_script")),
-    ("desktop_control", "控制滑鼠、鍵盤與視窗", "點擊、輸入文字、操作視窗元件、開啟軟體", ALLOW,
-     ("click_screen", "type_text", "ui_invoke", "ui_type", "ui_click", "launch_application", "send_ide_feedback")),
+     ("run_background_shell", "run_linux_shell", "run_skill_script",
+      "git_status", "git_diff", "git_log", "git_commit", "git_pull", "git_push",
+      "create_custom_tool", "list_custom_tools", "run_custom_tool", "delete_custom_tool")),
+    ("desktop_control", "控制滑鼠、鍵盤與視窗", "點擊、輸入文字、操作視窗元件、開啟軟體（含隔離幽靈桌面）", ALLOW,
+     ("click_screen", "type_text", "ui_invoke", "ui_type", "ui_click", "launch_application", "send_ide_feedback",
+      "ghost_launch_app", "ghost_click", "ghost_type", "ghost_key", "ghost_scroll", "ghost_close_app")),
     ("screen_read", "讀取螢幕與視窗內容", "截圖、讀取視窗文字與介面結構", ALLOW,
      ("capture_desktop_screen", "inspect_window_background", "inspect_accessibility_tree", "list_windows",
-      "ui_read_text")),
+      "ui_read_text", "watch_video", "ghost_list_windows", "ghost_inspect_window", "computer_read_pages")),
     ("browser", "瀏覽器自動化", "開啟網頁、點擊、輸入、擷取內容", ALLOW,
-     ("browser_navigate", "browser_screenshot", "browser_extract", "browser_click", "browser_type", "browser_close")),
+     ("browser_navigate", "browser_screenshot", "browser_extract", "browser_click", "browser_type", "browser_close",
+      "open_url_for_user")),
     ("web", "網路搜尋與讀取網頁", "搜尋網路、下載網頁內容", ASK, ("web_search", "web_fetch")),
     ("google_read", "讀取 Google 資料", "讀郵件、搜尋雲端硬碟、查看日曆", ALLOW,
      ("gmail_list_messages", "gmail_read_message", "gdrive_search_files", "gcalendar_list_events",
@@ -85,8 +91,8 @@ FEATURE_TREE: List[Tuple[str, str, str, List[Tuple[str, str, str, Tuple[str, ...
 ]
 
 # ---------------------------------------------------------------------------
-# AI 可使用的應用程式（允許清單）
-# 不在清單內的程式，AI 要開啟、讀取或操作它之前一律先跳出「允許請求」。
+# AI 可使用的應用程式（設定 → 應用程式）
+# 沒開的程式，AI 不論在哪種執行模式都不能開啟、讀取或操作（見 is_app_allowed / blocked_app）。
 # ---------------------------------------------------------------------------
 # key: (顯示名稱, 比對關鍵字)。關鍵字會和 exe 檔名、視窗程式名稱或 AI 給的名稱做「包含」比對。
 KNOWN_APPS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
@@ -113,10 +119,103 @@ DEFAULT_ALLOWED_APPS: List[Dict[str, str]] = [{"key": "chrome", "name": KNOWN_AP
 # Syntra 自己的視窗永遠可以操作
 _SELF_APPS = {"python", "pythonw", "syntra"}
 
-# 會「使用某個應用程式」的工具
+# 會「使用某個應用程式」的工具（滑鼠鍵盤類工具作用在前景視窗所屬的程式）
 APP_TOOLS = {"launch_application", "dispatch_ai_coding_prompt", "inspect_accessibility_tree", "send_ide_feedback",
              "inspect_window_background", "ui_invoke", "ui_type", "ui_click", "ui_read_text",
-             "click_screen", "type_text"}
+             "click_screen", "type_text", "computer_key", "computer_scroll", "computer_drag", "computer_read_pages",
+             "ghost_launch_app", "ghost_inspect_window", "ghost_click", "ghost_type", "ghost_key", "ghost_scroll", "ghost_close_app",
+             "fill_credential"}
+# 會執行指令的工具：指令裡如果開啟／執行某個程式，也要過應用程式授權
+COMMAND_TOOLS = {"run_background_shell", "run_linux_shell", "sandbox_execute"}
+
+# ---------------------------------------------------------------------------
+# 應用程式授權是最高原則：「設定 → 權限 → 應用程式」沒開的程式，不論輸入框選了哪個執行模式
+# （嚴格審查／預設／自動／Turbo），Syntra 都不能用任何方式開啟、讀取或操作它。
+# 執行模式只決定「已授權的操作要不要再問一次」，不會放寬應用程式授權。
+# ---------------------------------------------------------------------------
+_SHELL_PROGRAMS = {"powershell", "pwsh", "cmd", "bash", "sh", "wsl", "python", "python3", "py", "pythonw", "node",
+                   "npm", "npx", "pip", "git", "where", "echo", "dir", "ls", "cd", "set-location", "get-childitem",
+                   "get-content", "select-string", "grep", "find", "cat", "type", "sed", "awk", "wc", "head", "tail"}
+_LAUNCH_VERB_RE = re.compile(
+    r"(?:^|[;&|(\s])(?:start-process|saps|start|invoke-item|ii|explorer(?:\.exe)?|\[system\.diagnostics\.process\]::start\(|"
+    r"os\.startfile\(|subprocess\.(?:popen|run|call)\(\s*\[?)\s*(?:-filepath\s+)?(?:\"([^\"]+)\"|'([^']+)'|([^\s;|&)\]]+))",
+    re.IGNORECASE)
+_EXE_RE = re.compile(r"(?:\"([^\"]+\.(?:exe|lnk|appref-ms))\"|'([^']+\.(?:exe|lnk|appref-ms))'|([^\s\"';|&]+\.(?:exe|lnk|appref-ms)))",
+                     re.IGNORECASE)
+_SEGMENT_SPLIT_RE = re.compile(r"[;|&\n]+")
+
+
+def _assoc_executable(path_or_name: str) -> str:
+    """文件檔（.docx、.pdf…）會用哪個程式開啟（查 Windows 檔案關聯，取不到回傳空字串）。"""
+    ext = os.path.splitext(path_or_name.strip().strip('"\''))[1].lower()
+    if not ext or ext in (".exe", ".lnk", ".appref-ms"):
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        buf = ctypes.create_unicode_buffer(520)
+        size = wintypes.DWORD(520)
+        hr = ctypes.windll.shlwapi.AssocQueryStringW(0, 2, ext, None, buf, ctypes.byref(size))  # 2 = ASSOCSTR_EXECUTABLE
+        return buf.value if hr == 0 else ""
+    except Exception:
+        return ""
+
+
+def programs_in_command(cmd: str) -> List[str]:
+    """一段指令會開啟／執行哪些程式：Start-Process / start / Invoke-Item / explorer 的目標、
+    明確寫出的 .exe/.lnk 路徑，以及每段指令開頭、屬於已知應用程式的指令（例如 code、winword）。"""
+    text = cmd or ""
+    found: List[str] = []
+
+    def add(target: str):
+        t = (target or "").strip().strip('"\'')
+        if not t or t.lower().startswith(("http://", "https://", "-")):
+            return
+        assoc = _assoc_executable(t)
+        name = assoc or t
+        if name not in found:
+            found.append(name)
+
+    for m in _LAUNCH_VERB_RE.finditer(text):
+        add(next(g for g in m.groups() if g))
+    for m in _EXE_RE.finditer(text):
+        add(next(g for g in m.groups() if g))
+    for seg in _SEGMENT_SPLIT_RE.split(text):
+        first = seg.strip().lstrip("&").strip().split(" ", 1)[0].strip('"\'') if seg.strip() else ""
+        if not first:
+            continue
+        stem = first.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        stem = stem[:-4] if stem.endswith(".exe") else stem
+        if stem in _SHELL_PROGRAMS:
+            continue
+        key, _ = identify_app(first)
+        if key in KNOWN_APPS:
+            add(first)
+    return [p for p in found if identify_app(p)[0] not in _SELF_APPS
+            and identify_app(p)[0].split(" ")[0] not in _SHELL_PROGRAMS]
+
+
+def app_block_message(app_name: str) -> str:
+    return (f"「{app_name}」沒有在「設定 → 權限 → 應用程式」中開啟，Syntra 不能以任何方式開啟、讀取或操作它"
+            "（不論輸入框目前選的是哪種執行模式）。請直接告訴使用者：如果要讓我使用它，請到設定的應用程式權限裡開啟"
+            f"「{app_name}」。不要改用其他工具、指令或其他程式繞過。")
+
+
+def blocked_app(settings: Optional[Dict[str, Any]], app_name_or_path: str) -> Optional[Tuple[str, str]]:
+    """這個程式沒被授權就回傳 (key, 顯示名稱)，有授權或認不出來回傳 None。"""
+    key, display = identify_app(app_name_or_path)
+    if not key or is_app_allowed(settings, key):
+        return None
+    return key, display or app_name_or_path
+
+
+def current_settings() -> Dict[str, Any]:
+    """沒有 brain 可用時（背景建圖等）直接讀設定檔。"""
+    try:
+        from .settings_manager import SettingsManager
+        return SettingsManager().get_raw()
+    except Exception:
+        return {}
 
 
 def identify_app(name: str) -> Tuple[str, str]:
@@ -131,20 +230,141 @@ def identify_app(name: str) -> Tuple[str, str]:
         if low == key.replace("_", " ") or any(
                 (w == low) if len(w) <= 4 else (w in low) for w in words):
             return key, display
+    # 市集 App：用 App 識別碼（shell:AppsFolder\…!App）或安裝資料夾裡的 exe 開啟時，
+    # 要對回掃描清單裡同一個軟體的 key，不然同一個軟體換個開法就被當成「認不出來」擋下
+    family = _package_family(raw)
+    if family:
+        hit = _store_app_index().get(family)
+        if hit:
+            return hit
     return low, stem
 
 
+_WINDOWSAPPS_RE = re.compile(r"windowsapps[\\/]+([^_\\/]+)_[^\\/]*?__([a-z0-9]+)(?:[\\/]|$)", re.IGNORECASE)
+_STORE_INDEX: Dict[str, Any] = {"ts": 0.0, "map": {}}
+
+
+def _package_family(raw: str) -> str:
+    """App 識別碼或 WindowsApps 安裝路徑 → 套件家族名稱（小寫，例如 microsoft.paint_8wekyb3d8bbwe）；其他回傳空字串。"""
+    s = (raw or "").strip().strip('"')
+    if "!" in s:
+        aumid = s.replace("/", "\\").rsplit("\\", 1)[-1]
+        fam = aumid.split("!", 1)[0]
+        return fam.lower() if "_" in fam else ""
+    m = _WINDOWSAPPS_RE.search(s)
+    return f"{m.group(1)}_{m.group(2)}".lower() if m else ""
+
+
+def _store_app_index() -> Dict[str, Tuple[str, str]]:
+    """掃描清單裡用 App 識別碼啟動的軟體：{套件家族: (key, 名稱)}（跟著掃描快取更新）。"""
+    import time as _t
+    if _STORE_INDEX["map"] and _t.time() - _STORE_INDEX["ts"] < 300:
+        return _STORE_INDEX["map"]
+    out: Dict[str, Tuple[str, str]] = {}
+    try:
+        from .app_discovery_and_launcher import scan_all_local_apps
+        for a in scan_all_local_apps(False) or []:
+            fam = _package_family(str(a.get("launch_target") or ""))
+            if fam and a.get("key") and (fam not in out or "!" in str(a.get("launch_target"))):
+                out[fam] = (str(a["key"]), str(a.get("name") or a["key"]))
+    except Exception:
+        out = {}
+    _STORE_INDEX.update(ts=_t.time(), map=out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 應用程式預設權限：讀到的每個程式依「性質」決定預設開或關（不認個別軟體名稱，只看類別關鍵字）。
+# 敏感類（通訊／金融／密碼憑證／遠端控制／系統管理）預設關，其他一般程式預設開；
+# 使用者在「設定 → 應用程式」手動切換過的，以使用者的選擇為準。
+# ---------------------------------------------------------------------------
+SENSITIVE_APP_CATEGORIES: List[Tuple[str, str, Tuple[str, ...]]] = [
+    ("communication", "通訊／郵件",
+     ("chat", "message", "messenger", "mail", "email", "outlook", "thunderbird", "line", "discord", "teams", "slack",
+      "telegram", "whatsapp", "wechat", "weixin", "skype", "zoom", "signal", "kakaotalk", "聊天", "訊息", "郵件", "通訊")),
+    ("finance", "金融／付款",
+     ("bank", "banking", "pay", "payment", "wallet", "trade", "trading", "broker", "crypto", "bitcoin", "exchange",
+      "invest", "stock", "securities", "銀行", "證券", "券商", "支付", "付款", "錢包", "交易", "股票", "看盤", "期貨")),
+    ("credentials", "密碼／憑證",
+     ("password", "passkey", "keepass", "1password", "bitwarden", "lastpass", "dashlane", "authenticator", "vault",
+      "keychain", "credential", "密碼", "驗證器", "憑證")),
+    ("remote", "遠端控制",
+     ("teamviewer", "anydesk", "remote desktop", "mstsc", "rdp", "vnc", "rustdesk", "parsec", "chrome remote", "遠端")),
+    ("system", "系統管理",
+     ("terminal", "powershell", "cmd", "command prompt", "regedit", "registry", "control panel", "task manager",
+      "taskmgr", "services", "mmc", "group policy", "gpedit", "device manager", "windows security", "defender",
+      "firewall", "終端機", "登錄編輯", "控制台", "工作管理員", "系統設定")),
+]
+_INFO_CACHE: Dict[str, Tuple[str, str]] = {}
+
+
+def _kw_hit(word: str, hay: str) -> bool:
+    # 短英文字（line、pay、cmd…）要整字比對，避免 online、display、cmdlet 誤判
+    if re.fullmatch(r"[a-z0-9 ]{1,5}", word):
+        return re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", hay) is not None
+    return word in hay
+
+
+def sensitive_category(key: str, name: str = "", publisher: str = "") -> Optional[Tuple[str, str]]:
+    """這個程式屬於哪個敏感類別（回傳 (類別代碼, 中文名稱)），一般程式回傳 None。"""
+    hay = " ".join([key or "", name or "", publisher or ""]).lower().replace("_", " ")
+    for code, label, words in SENSITIVE_APP_CATEGORIES:
+        if any(_kw_hit(w, hay) for w in words):
+            return code, label
+    return None
+
+
+def _app_info(key: str) -> Optional[Tuple[str, str]]:
+    """(顯示名稱, 發行商)：先查內建表，再查本機掃描到的程式；都不認得回傳 None（未知程式）。"""
+    if key in _INFO_CACHE:
+        return _INFO_CACHE[key]
+    info: Optional[Tuple[str, str]] = None
+    if key in KNOWN_APPS:
+        info = (KNOWN_APPS[key][0], "")
+    else:
+        try:
+            from .app_discovery_and_launcher import scan_all_local_apps
+            for a in scan_all_local_apps(False) or []:
+                if a.get("key") == key:
+                    info = (str(a.get("name") or key), str(a.get("publisher") or ""))
+                    break
+        except Exception:
+            info = None
+    if info is not None:
+        _INFO_CACHE[key] = info
+    return info
+
+
+def app_default_allowed(key: str, name: str = "", publisher: str = "") -> bool:
+    """使用者沒手動設定過時的預設：敏感類關、一般程式開。"""
+    return sensitive_category(key, name, publisher) is None
+
+
 def allowed_apps(settings: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """使用者手動開啟的程式（不含「依預設開啟」的一般程式）。"""
     apps = _section(settings, "apps").get("allowed")
     if not isinstance(apps, list):
         return [dict(a) for a in DEFAULT_ALLOWED_APPS]
     return [a for a in apps if isinstance(a, dict) and a.get("key")]
 
 
-def is_app_allowed(settings: Optional[Dict[str, Any]], key: str) -> bool:
+def denied_apps(settings: Optional[Dict[str, Any]]) -> set:
+    return {str(k) for k in (_section(settings, "apps").get("denied") or []) if k}
+
+
+def is_app_allowed(settings: Optional[Dict[str, Any]], key: str, name: str = "", publisher: str = "") -> bool:
+    """手動關閉 → 不行；手動開啟 → 可以；否則依預設（敏感關、一般開；連程式都認不出來的未知程式 → 關）。
+    呼叫端已經知道程式的名稱／發行商（例如掃描結果）時可以一起傳進來，用來判斷類別。"""
     if not key or key in _SELF_APPS:
         return True
-    return any(a.get("key") == key for a in allowed_apps(settings))
+    if key in denied_apps(settings):
+        return False
+    if any(a.get("key") == key for a in allowed_apps(settings)):
+        return True
+    info = _app_info(key) or ((name, publisher) if name else None)
+    if info is None:
+        return False
+    return app_default_allowed(key, info[0], info[1])
 
 
 def with_app_allowed(settings: Optional[Dict[str, Any]], key: str, name: str) -> List[Dict[str, str]]:
@@ -201,6 +421,7 @@ _PLAIN_ACTIONS = {
     "inspect_window_background": lambda a: "讀取某個視窗裡的文字內容",
     "inspect_accessibility_tree": lambda a: "讀取某個視窗上的按鈕與文字",
     "ui_read_text": lambda a: "讀取視窗上的文字",
+    "computer_read_pages": lambda a: "在某個視窗裡從頭往下捲，逐畫面讀完文件內容",
     "list_windows": lambda a: "查看你目前開著哪些視窗",
     "list_installed_software": lambda a: "查看電腦上安裝了哪些軟體"
                                          + (f"（找「{_short(a.get('query'), 30)}」）" if a.get("query") else ""),
@@ -210,11 +431,20 @@ _PLAIN_ACTIONS = {
     "ui_invoke": lambda a: "按下視窗上的按鈕",
     "ui_type": lambda a: f"在視窗輸入框打字：「{_short(a.get('text'), 40)}」",
     "launch_application": lambda a: f"開啟軟體「{_short(a.get('target'), 40)}」",
+    "ghost_launch_app": lambda a: f"在隱藏幽靈桌面背景開啟軟體「{_short(a.get('target'), 40)}」",
+    "ghost_list_windows": lambda a: "查看隱藏幽靈桌面中的視窗清單",
+    "ghost_inspect_window": lambda a: "讀取隱藏幽靈桌面中視窗的畫面與元件結構",
+    "ghost_click": lambda a: "在隱藏幽靈桌面的視窗內點擊項目",
+    "ghost_type": lambda a: f"在隱藏幽靈桌面的視窗內打字：「{_short(a.get('text'), 40)}」",
+    "ghost_key": lambda a: f"在隱藏幽靈桌面的視窗內送出按鍵「{_short(a.get('key'), 20)}」",
+    "ghost_scroll": lambda a: f"在隱藏幽靈桌面的視窗內捲動畫面（{a.get('direction') or 'down'}）",
+    "ghost_close_app": lambda a: "關閉隱藏幽靈桌面中的視窗或程式",
     "send_ide_feedback": lambda a: "把訊息送到你的程式編輯器",
     "run_background_shell": lambda a: f"在電腦上執行一段指令：{_short(a.get('command'), 80)}",
     "run_linux_shell": lambda a: f"在 Linux 環境執行指令：{_short(a.get('command'), 80)}",
     "run_skill_script": lambda a: "執行技能附帶的腳本",
     "browser_navigate": lambda a: f"用瀏覽器開啟網頁 {_short(a.get('url'), 60)}",
+    "open_url_for_user": lambda a: f"在你的瀏覽器打開 {_short(a.get('url'), 60)}",
     "browser_click": lambda a: "在網頁上點擊",
     "browser_type": lambda a: "在網頁上輸入文字",
     "browser_screenshot": lambda a: "擷取網頁畫面",
@@ -321,7 +551,6 @@ ANTIVIRUS_DLC_TOOLS: Tuple[str, ...] = (
     "scan_byovd_and_early_boot",
     "scan_memory_injections",
     "cdr_sanitize_file",
-    "sandbox_execute",
     "audit_system_security",
     "kill_threat_process",
     "block_malicious_ip",

@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, Optional
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QFont, QIcon
 from PyQt5.QtWidgets import (
+    QSpinBox,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -41,7 +42,8 @@ from ui.google_signin_button import (CONSOLE_URL, SETUP_GUIDE_HTML, GoogleLoginW
                                      revoke_google_access)
 from core.permissions import (ALLOW, ASK, DENY, AGENT_PERMISSION_CATEGORIES, FEATURE_TREE, GOOGLE_SCOPE_OPTIONS,
                               KNOWN_APPS, POLICY_LABELS, allowed_apps, default_permissions, enabled_google_scopes,
-                              identify_app)
+                              identify_app, sensitive_category)
+from core.permissions import denied_apps as perm_denied_apps
 from core.habit_sync_engine import habit_sync_engine
 from core.user_profile_manager import user_profile_manager
 from core.addon_module_manager import addon_module_manager
@@ -78,6 +80,7 @@ class SettingsDialog(QDialog):
 
     sig_settings_saved = pyqtSignal(dict)
     sig_language_changed = pyqtSignal(str)
+    sig_dlc_changed = pyqtSignal()
 
     def __init__(
         self,
@@ -93,14 +96,39 @@ class SettingsDialog(QDialog):
         self.async_worker = async_worker
 
         self.setWindowTitle(t("settings_title"))
-        self.resize(760, 580)
-        self.setMinimumSize(680, 500)
+        self._apply_initial_geometry()
 
-        # 保持現代暗色風格
+        # 保持現代暗色風格（明確指定 QLabel 與 QScrollBar 配色，杜絕 Windows 預設黑字或白色捲軸殘留）
         self.setStyleSheet("""
             QDialog {
                 background-color: #12141c;
                 color: #f1f5f9;
+            }
+            QLabel {
+                color: #e2e8f0;
+                background: transparent;
+            }
+            QScrollBar:vertical, QScrollBar:horizontal {
+                background: #0f1420;
+                width: 8px;
+                height: 8px;
+                margin: 0px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+                background: rgba(148, 163, 184, 0.32);
+                border-radius: 4px;
+                min-height: 24px;
+                min-width: 24px;
+            }
+            QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
+                background: rgba(96, 165, 250, 0.65);
+            }
+            QScrollBar::add-line, QScrollBar::sub-line,
+            QScrollBar::add-page, QScrollBar::sub-page {
+                background: none;
+                height: 0px;
+                width: 0px;
             }
             QTabWidget::pane {
                 border: 1px solid rgba(255, 255, 255, 0.08);
@@ -141,7 +169,7 @@ class SettingsDialog(QDialog):
                 padding: 0 8px;
                 color: #38bdf8;
             }
-            QLineEdit, QComboBox {
+            QLineEdit, QComboBox, QSpinBox {
                 background-color: #1c202c;
                 border: 1px solid rgba(255, 255, 255, 0.12);
                 border-radius: 6px;
@@ -149,9 +177,10 @@ class SettingsDialog(QDialog):
                 padding: 7px 12px;
                 font-size: 13px;
             }
-            QLineEdit:focus, QComboBox:focus {
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
                 border-color: #60a5fa;
             }
+            QSpinBox:disabled { color: #64748b; }
             QComboBox QAbstractItemView {
                 background-color: #161922;
                 color: #f1f5f9;
@@ -205,34 +234,82 @@ class SettingsDialog(QDialog):
         self._load_settings_to_ui()
         self.tabs.setCurrentIndex(initial_tab_index)
         apply_scale_to_widget_tree(self, current_app_scale())
+        self._apply_initial_geometry()
+        if getattr(self, "embedded_api_panel", None) is not None:
+            self.embedded_api_panel.refresh_table_metrics()
+
+    def _apply_initial_geometry(self):
+        """依目前螢幕可用範圍計算合適的預設與最小尺寸，避免視窗過大或超出工作列。"""
+        target_w, target_h = 980, 680
+        min_w, min_h = 720, 520
+        try:
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                min_w = min(min_w, max(480, int(avail.width() * 0.80)))
+                min_h = min(min_h, max(380, int(avail.height() * 0.75)))
+                target_w = min(target_w, max(min_w, int(avail.width() * 0.82)))
+                target_h = min(target_h, max(min_h, int(avail.height() * 0.82)))
+        except Exception:
+            pass
+        self.setMinimumSize(min_w, min_h)
+        self.resize(target_w, target_h)
+
+    @staticmethod
+    def _wrap_scroll(widget: QWidget) -> QScrollArea:
+        """將分頁包進透明 QScrollArea，避免長表單把整個設定視窗的 minimumSizeHint 撐爆。"""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        scroll.setWidget(widget)
+        return scroll
 
     def _build_ui(self):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(18, 16, 18, 16)
         main_layout.setSpacing(14)
 
-        # 頂部標題說明列
+        # 頂部標題說明列（避免與語系字串內建的 ⚙️ 重複顯示雙齒輪）
         header_row = QHBoxLayout()
-        header_icon = QLabel("⚙️")
-        header_icon.setFont(QFont("Segoe UI Emoji", 20))
-        header_row.addWidget(header_icon)
+        raw_title = str(t("settings_title") or "")
+        if not raw_title.lstrip().startswith("⚙️"):
+            header_icon = QLabel("⚙️")
+            header_icon.setFont(QFont("Segoe UI Emoji", 18))
+            header_row.addWidget(header_icon)
 
-        self.lbl_header_title = QLabel(f"<b>{t('settings_title')}</b>")
+        self.lbl_header_title = QLabel(f"<b>{raw_title}</b>")
         self.lbl_header_title.setFont(QFont("Segoe UI", 14, QFont.Bold))
         header_row.addWidget(self.lbl_header_title)
         header_row.addStretch()
         main_layout.addLayout(header_row)
 
-        # 主分頁結構
+        # 主分頁結構（長表單分頁統一包 QScrollArea，避免撐爆視窗最小高度）
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._create_general_tab(), t("settings_tab_general"))
+        self.tabs.addTab(self._wrap_scroll(self._create_general_tab()), t("settings_tab_general"))
         self.tabs.addTab(self._create_api_tab(), t("settings_tab_api"))
-        self.tabs.addTab(self._create_discord_tab(), t("settings_tab_discord"))
-        self.tabs.addTab(self._create_security_tab(), t("settings_tab_security"))
-        self.tabs.addTab(self._create_dnd_tab(), t("settings_tab_dnd"))
+        self.tabs.addTab(self._wrap_scroll(self._create_discord_tab()), t("settings_tab_discord"))
+        self.tabs.addTab(self._wrap_scroll(self._create_security_tab()), t("settings_tab_security"))
+        self.tabs.addTab(self._wrap_scroll(self._create_dnd_tab()), t("settings_tab_dnd"))
         self.tabs.addTab(self._create_google_habit_tab(), "🌐 Google & 習慣同步")
+        self.tabs.addTab(self._create_apps_tab(), "📱 應用程式")
+        try:
+            from ui.credential_vault_panel import CredentialVaultPanel
+            self.tabs.addTab(self._wrap_scroll(CredentialVaultPanel(self)), "🔑 帳密庫")
+        except Exception as _vault_err:  # 帳密庫壞掉不能讓整個設定頁打不開
+            self.tabs.addTab(QLabel(f"帳密庫無法載入：{_vault_err}"), "🔑 帳密庫")
         self.tabs.addTab(self._create_permissions_tab(), "🔐 權限與功能")
         self.tabs.addTab(self._create_addons_tab(), "🧩 選配模組 (DLC)")
+        # 分頁太多、一排放不下 → 不顯示分頁列，改用標題列右邊的下拉選單切換
+        self.tabs.tabBar().hide()
+        self.combo_section = QComboBox()
+        self.combo_section.setObjectName("settingsSectionCombo")
+        self.combo_section.setMinimumWidth(240)
+        self.combo_section.setMaxVisibleItems(12)
+        self.combo_section.setCursor(Qt.PointingHandCursor)
+        self._sync_section_combo()
+        self.combo_section.currentIndexChanged.connect(self._on_section_chosen)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        header_row.addWidget(self.combo_section)
         main_layout.addWidget(self.tabs, stretch=1)
 
         # 底部動作列 (儲存、取消)
@@ -331,6 +408,33 @@ class SettingsDialog(QDialog):
         fs_layout.addWidget(lbl_fs_hint)
         layout.addWidget(self.grp_font_size)
 
+        # 4. 智慧路由：所有模型都不能用時的最後手段
+        self.grp_short_budget = QGroupBox("🧭 智慧路由：所有模型都不能用時的最後手段")
+        sb_layout = QVBoxLayout(self.grp_short_budget)
+        sb_layout.setSpacing(8)
+        self.chk_short_budget = QCheckBox("所有模型都失敗時，改用「餘額只付得起較短回覆」的模型，縮短回覆上限再試一次")
+        sb_layout.addWidget(self.chk_short_budget)
+        sb_row = QHBoxLayout()
+        sb_row.addWidget(QLabel("最少要付得起的回覆長度（token）："))
+        self.spin_short_budget = QSpinBox()
+        from core.settings_manager import SHORT_BUDGET_MIN, SHORT_BUDGET_MAX
+        self.spin_short_budget.setRange(SHORT_BUDGET_MIN, SHORT_BUDGET_MAX)
+        self.spin_short_budget.setSingleStep(512)
+        self.spin_short_budget.setMinimumWidth(120)
+        sb_row.addWidget(self.spin_short_budget)
+        sb_row.addStretch()
+        sb_layout.addLayout(sb_row)
+        self.chk_short_budget.toggled.connect(self.spin_short_budget.setEnabled)
+        lbl_sb_hint = QLabel(
+            "💡 平常不會用到：只要還有其他模型能用，路由一定先換模型，回覆長度維持正常。"
+            "只有每個可用模型都失敗、也沒有快恢復的，才會用這個。數字越小越容易撐下去，"
+            "但長篇回覆或寫檔時越容易被截斷（建議 4096 以上）。"
+        )
+        lbl_sb_hint.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        lbl_sb_hint.setWordWrap(True)
+        sb_layout.addWidget(lbl_sb_hint)
+        layout.addWidget(self.grp_short_budget)
+
         layout.addStretch()
         return widget
 
@@ -344,35 +448,34 @@ class SettingsDialog(QDialog):
         if self.parent() is not None and hasattr(self.parent(), "set_ui_font_size"):
             self.parent().set_ui_font_size(pt)
         apply_scale_to_widget_tree(self, pt_to_scale(pt))
+        if getattr(self, "embedded_api_panel", None) is not None:
+            self.embedded_api_panel.refresh_table_metrics()
 
     def _create_api_tab(self) -> QWidget:
+        """直接內嵌完整 API Key 智慧管理器，移除多餘的二層跳轉中轉頁。"""
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+        self.embedded_api_panel = None
+        if self.api_manager is not None and self.async_worker is not None:
+            try:
+                from desktop_app import ApiManagerDialog
+                self.embedded_api_panel = ApiManagerDialog(
+                    self.api_manager,
+                    self.async_worker,
+                    parent=self,
+                    embedded=True,
+                )
+                layout.addWidget(self.embedded_api_panel, stretch=1)
+                return widget
+            except Exception:
+                self.embedded_api_panel = None
 
-        info_box = QFrame()
-        info_box.setStyleSheet("background: rgba(30, 58, 138, 0.2); border: 1px solid rgba(59, 130, 246, 0.3); border-radius: 8px; padding: 10px;")
-        ib_layout = QVBoxLayout(info_box)
-        ib_layout.setContentsMargins(8, 8, 8, 8)
-        
-        lbl_info = QLabel("<b>🔑 多組 API Provider 與模型接入中心</b><br><span style='color:#94a3b8; font-size:12px;'>支援 Google Gemini、OpenAI、Anthropic Claude、DeepSeek、本地 Ollama 等多組金鑰與自訂端點。</span>")
-        lbl_info.setWordWrap(True)
-        ib_layout.addWidget(lbl_info)
-        layout.addWidget(info_box)
-
-        btn_open_api_mgr = QPushButton("🔑 開啟完整 API Key 管理器 (新增 / 測試連線 / 自動獲取模型)")
-        btn_open_api_mgr.setObjectName("primaryBtn")
-        btn_open_api_mgr.setCursor(Qt.PointingHandCursor)
-        btn_open_api_mgr.clicked.connect(self._open_embedded_api_manager)
-        layout.addWidget(btn_open_api_mgr)
-
-        # 顯示當前已配置的金鑰摘要
         self.lbl_api_summary = QLabel("讀取金鑰清單中...")
         self.lbl_api_summary.setStyleSheet("background: #0e1015; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 12px; font-size: 12.5px; color: #cbd5e1;")
         self.lbl_api_summary.setWordWrap(True)
         layout.addWidget(self.lbl_api_summary, stretch=1)
-
         return widget
 
     def _create_discord_tab(self) -> QWidget:
@@ -404,6 +507,64 @@ class SettingsDialog(QDialog):
         form.addRow(self.lbl_dc_webhook, self.input_dc_webhook)
 
         layout.addLayout(form)
+
+        # Telegram 雙向遠端（下指令、收結果、批准卡）
+        grp_tg = QGroupBox("✈️ Telegram 雙向遠端")
+        tg_form = QFormLayout(grp_tg)
+        self.chk_tg_enabled = QCheckBox("啟用 Telegram（在手機下指令給 Syntra、收結果與批准卡）")
+        tg_form.addRow(self.chk_tg_enabled)
+        self.input_tg_token = QLineEdit()
+        self.input_tg_token.setEchoMode(QLineEdit.Password)
+        self.input_tg_token.setPlaceholderText("向 @BotFather 建立機器人後拿到的 Token")
+        tg_form.addRow(QLabel("Bot Token"), self.input_tg_token)
+        self.input_tg_chats = QLineEdit()
+        self.input_tg_chats.setPlaceholderText("允許的聊天 ID，多個用逗號分隔（先傳訊息給機器人，它會回你的 ID）")
+        tg_form.addRow(QLabel("允許的聊天 ID"), self.input_tg_chats)
+        self.chk_tg_security = QCheckBox("高風險操作的批准卡也推到 Telegram")
+        tg_form.addRow(self.chk_tg_security)
+        layout.addWidget(grp_tg)
+
+        # 通用 Webhook（HMAC 簽章）
+        grp_wh = QGroupBox("🔗 通用 Webhook（讓其他系統觸發任務）")
+        wh_form = QFormLayout(grp_wh)
+        self.chk_wh_enabled = QCheckBox("啟用 Webhook（每個請求都要 HMAC-SHA256 簽章）")
+        wh_form.addRow(self.chk_wh_enabled)
+        self.input_wh_host = QLineEdit()
+        self.input_wh_host.setPlaceholderText("127.0.0.1（只有這台電腦能呼叫；改 0.0.0.0 才開放區網）")
+        wh_form.addRow(QLabel("監聽位址"), self.input_wh_host)
+        self.spin_wh_port = QSpinBox()
+        self.spin_wh_port.setRange(1024, 65535)
+        self.spin_wh_port.setValue(8765)
+        wh_form.addRow(QLabel("連接埠"), self.spin_wh_port)
+        self.input_wh_instructions = QLineEdit()
+        self.input_wh_instructions.setPlaceholderText("收到事件時要 AI 做什麼，例如：整理 GitHub 新 issue 的重點傳到 Telegram")
+        wh_form.addRow(QLabel("收到事件時"), self.input_wh_instructions)
+        self.chk_wh_task_field = QCheckBox("允許請求內文的 task 欄位直接當任務（只限 Syntra 簽章格式）")
+        wh_form.addRow(self.chk_wh_task_field)
+        wh_btns = QHBoxLayout()
+        btn_copy_secret = QPushButton("複製密鑰")
+        btn_regen_secret = QPushButton("重新產生密鑰")
+        wh_btns.addWidget(btn_copy_secret)
+        wh_btns.addWidget(btn_regen_secret)
+        wh_form.addRow(wh_btns)
+
+        def _copy_secret():
+            sec = ((self.settings_manager.get_raw() or {}).get("webhook") or {}).get("secret") or ""
+            if not sec:
+                QMessageBox.information(self, "Webhook", "先勾選啟用並儲存設定，就會產生密鑰。")
+                return
+            from PyQt5.QtWidgets import QApplication as _QApp
+            _QApp.clipboard().setText(sec)
+            QMessageBox.information(self, "Webhook", "密鑰已複製。請只貼到要呼叫 Syntra 的服務裡，不要公開。")
+
+        def _regen_secret():
+            if QMessageBox.question(self, "重新產生密鑰", "舊密鑰會立刻失效，用舊密鑰的服務都要更新。確定嗎？")                     != QMessageBox.Yes:
+                return
+            self.settings_manager.update_settings({"webhook": {"regenerate_secret": True}})
+            _copy_secret()
+        btn_copy_secret.clicked.connect(_copy_secret)
+        btn_regen_secret.clicked.connect(_regen_secret)
+        layout.addWidget(grp_wh)
         layout.addStretch()
         return widget
 
@@ -575,7 +736,7 @@ class SettingsDialog(QDialog):
         form_persona = QFormLayout()
         form_persona.setLabelAlignment(Qt.AlignLeft)
         self.input_user_nickname = QLineEdit()
-        self.input_user_nickname.setPlaceholderText("例如：Tim / 老闆（存於 user_profile/personal_info.json）")
+        self.input_user_nickname.setPlaceholderText("例如：Alex / 開發者（存於 user_profile/personal_info.json）")
         form_persona.addRow("您的稱呼：", self.input_user_nickname)
 
         self.input_user_role = QLineEdit()
@@ -672,66 +833,6 @@ class SettingsDialog(QDialog):
         g_layout.addLayout(g_btns)
         layout.addWidget(grp_g)
 
-        # 2. AI 可使用的應用程式（自動掃描本機應用程式 + 開關切換，預設除 Google 外全部關閉）
-        grp_apps = QGroupBox("📱 AI 可使用的應用程式（本機應用程式開關）")
-        apps_layout = QVBoxLayout(grp_apps)
-        apps_hint = QLabel(
-            "系統已自動讀取電腦上安裝的所有應用程式（桌面捷徑、開始選單與系統安裝清單）。<br>"
-            "• <b>預設規則：除了 Google 相關應用程式（如 Chrome、Gemini）預設開啟外，其餘應用程式預設皆為關閉</b>。<br>"
-            "• 請直接勾選開關決定哪些軟體允許 AI 直接開啟與操作；未開啟的軟體在使用前會跳出「允許請求」由您決定。"
-        )
-        apps_hint.setWordWrap(True)
-        apps_hint.setStyleSheet(hint_style)
-        apps_layout.addWidget(apps_hint)
-
-        filter_row = QHBoxLayout()
-        self.input_search_apps = QLineEdit()
-        self.input_search_apps.setPlaceholderText("🔍 搜尋本機應用程式（輸入名稱、發行商或來源過濾）...")
-        self.input_search_apps.textChanged.connect(self._on_filter_apps_list)
-        filter_row.addWidget(self.input_search_apps, stretch=1)
-
-        btn_rescan_apps = QPushButton("🔄 重新掃描本機程式")
-        btn_rescan_apps.setObjectName("secondaryBtn")
-        btn_rescan_apps.clicked.connect(lambda: self._rescan_and_populate_apps(force_refresh=True))
-        filter_row.addWidget(btn_rescan_apps)
-
-        btn_reset_google_only = QPushButton("🌐 僅開啟 Google (預設)")
-        btn_reset_google_only.setObjectName("secondaryBtn")
-        btn_reset_google_only.setToolTip("將所有非 Google 應用程式設為關閉，僅保留 Google 相關應用程式開啟")
-        btn_reset_google_only.clicked.connect(self._on_reset_apps_google_only)
-        filter_row.addWidget(btn_reset_google_only)
-        apps_layout.addLayout(filter_row)
-
-        self.lbl_apps_count_summary = QLabel("")
-        self.lbl_apps_count_summary.setStyleSheet("color: #38bdf8; font-size: 12px; font-weight: 600;")
-        apps_layout.addWidget(self.lbl_apps_count_summary)
-
-        self.list_allowed_apps = QListWidget()
-        self.list_allowed_apps.setMinimumHeight(230)
-        self.list_allowed_apps.setMaximumHeight(280)
-        self.list_allowed_apps.setStyleSheet(
-            "QListWidget { background: #1c202c; border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; color: #f1f5f9; padding: 4px; }"
-            "QListWidget::item { padding: 5px 6px; border-bottom: 1px solid rgba(255,255,255,0.05); }"
-            "QListWidget::item:hover { background: rgba(56, 189, 248, 0.12); }"
-        )
-        self.list_allowed_apps.itemChanged.connect(self._on_app_switch_toggled)
-        apps_layout.addWidget(self.list_allowed_apps)
-
-        apps_row = QHBoxLayout()
-        self.combo_add_app = QComboBox()
-        self.combo_add_app.setEditable(True)
-        for key, (display, _words) in KNOWN_APPS.items():
-            self.combo_add_app.addItem(display, key)
-        self.combo_add_app.setCurrentIndex(-1)
-        self.combo_add_app.lineEdit().setPlaceholderText("若清單中未列出免安裝程式，可在此輸入名稱或 .exe 路徑手動加入並開啟")
-        apps_row.addWidget(self.combo_add_app, stretch=1)
-        btn_add_app = QPushButton("＋ 手動加入並開啟")
-        btn_add_app.setObjectName("secondaryBtn")
-        btn_add_app.clicked.connect(self._on_add_allowed_app)
-        apps_row.addWidget(btn_add_app)
-        apps_layout.addLayout(apps_row)
-        layout.addWidget(grp_apps)
-
         # 3. AI 代理操作權限
         grp_a = QGroupBox("🤖 AI 代理操作權限")
         a_layout = QVBoxLayout(grp_a)
@@ -752,12 +853,55 @@ class SettingsDialog(QDialog):
             self.perm_agent_combos[key] = combo
             a_form.addRow(lbl, combo)
         a_layout.addLayout(a_form)
+        # 依前例自動核准：同一件事親自批准過 2 次以上就不再問（極高風險、PIN 永遠要問）
+        self.chk_precedent_auto = QCheckBox("依前例自動核准　—　同一件事你批准過 2 次以上就不再詢問"
+                                            "（刪除、寄信、付款、帳密等極高風險操作仍每次詢問）")
+        self.chk_precedent_auto.setToolTip("拒絕一次，同一件事就要重新累積；30 天沒再出現的前例會作廢。")
+        a_layout.addWidget(self.chk_precedent_auto)
+        btn_forget = QPushButton("清除所有核准前例")
+        btn_forget.setToolTip("之後每件事都重新詢問你")
+
+        def _forget_precedents():
+            try:
+                from core import approval_policy as _ap
+                n = _ap.forget_all()
+                QMessageBox.information(self, "已清除", f"已清除 {n} 筆核准前例，之後每件事都會重新詢問你。")
+            except Exception as e:
+                QMessageBox.warning(self, "清除失敗", str(e))
+        btn_forget.clicked.connect(_forget_precedents)
+        a_layout.addWidget(btn_forget)
         layout.addWidget(grp_a)
 
-        # 4. 防護功能開關
+        # 治理模式總開關＋回答查證＋高難任務投票
+        from core import governance as _gov
+        grp_g = QGroupBox("⚖️ 治理模式（AI 的安全與謹慎程度）")
+        g_form = QFormLayout(grp_g)
+        self.combo_governance = QComboBox()
+        for lv in _gov.LEVELS:
+            self.combo_governance.addItem(f"{_gov.LEVEL_LABELS[lv]}　—　{_gov.LEVEL_HINTS[lv]}", lv)
+        g_form.addRow(QLabel("<b>治理等級</b>"), self.combo_governance)
+        self.combo_answer_verify = QComboBox()
+        for val, text in (("", "跟著治理等級"), ("auto", "讀過外部資料才查證"),
+                          ("always", "每個回答都查證"), ("off", "不查證")):
+            self.combo_answer_verify.addItem(text, val)
+        self.combo_answer_verify.setToolTip("回答送出前逐段對照這次讀到的原文：不符就依原文更正、沒來源就標出來。")
+        g_form.addRow(QLabel("<b>回答來源查證</b>"), self.combo_answer_verify)
+        self.combo_ensemble = QComboBox()
+        for val, text in (("", "跟著治理等級"), ("auto", "最難的推理／分析任務自動多路投票"), ("off", "關閉")):
+            self.combo_ensemble.addItem(text, val)
+        self.combo_ensemble.setToolTip("最難（第 4 級）的推理／分析任務會同時請 3 個模型作答再比對，較準但多花錢。")
+        g_form.addRow(QLabel("<b>高難任務投票</b>"), self.combo_ensemble)
+        g_hint = QLabel("嚴格等級只會更謹慎：上面的單獨選項想放寬也不會生效。")
+        g_hint.setWordWrap(True)
+        g_hint.setStyleSheet(hint_style)
+        g_form.addRow(g_hint)
+        layout.addWidget(grp_g)
+
+        # 4. 防護功能開關（僅在資安 DLC 已解鎖／啟用時顯示，未啟用時隱藏避免誤導）
         grp_f = QGroupBox("🛡️ 防護功能")
+        self.grp_security_features = grp_f
         f_layout = QVBoxLayout(grp_f)
-        f_hint = QLabel("關閉上層功能時，底下的選項都會一起停用。<b>背景監控類功能需重新啟動 Syntra 才會生效</b>。")
+        f_hint = QLabel("關閉上層功能時，底下的選項都會一起停用。")
         f_hint.setWordWrap(True)
         f_hint.setStyleSheet(hint_style)
         f_layout.addWidget(f_hint)
@@ -777,6 +921,7 @@ class SettingsDialog(QDialog):
                 c_layout.addWidget(c_chk)
             p_chk.toggled.connect(child_box.setEnabled)
             f_layout.addWidget(child_box)
+        grp_f.setVisible(bool(addon_module_manager.is_guardian_enabled(self.settings_manager)))
         layout.addWidget(grp_f)
 
         layout.addStretch()
@@ -786,6 +931,77 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------------
     # 🧩 選配模組商店 (Mod / DLC Optional Add-ons)
     # ------------------------------------------------------------------
+    def _create_apps_tab(self) -> QWidget:
+        """📱 應用程式：讀到的每個程式一個開關。敏感類預設關、一般程式預設開；沒開的程式 AI 用任何方式都不能使用。"""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(12)
+        hint_style = "color: #94a3b8; font-size: 12px; font-weight: 400;"
+
+        apps_hint = QLabel(
+            "系統已自動讀取電腦上安裝的應用程式（桌面捷徑、開始選單與系統安裝清單）。<br>"
+            "• <b>預設規則：🔒 敏感程式預設關閉</b>（通訊／郵件、金融／付款、密碼／憑證、遠端控制、系統管理），"
+            "<b>其他一般程式預設開啟</b>。<br>"
+            "• <b>這裡是最高權限</b>：關閉的程式，不論輸入框選的是哪種執行模式（含 Turbo），"
+            "AI 都不能用任何方式開啟、讀取或操作它（包括按鍵、點擊、指令列）。輸入框的模式只管「已允許的操作要不要再問」。"
+        )
+        apps_hint.setWordWrap(True)
+        apps_hint.setStyleSheet(hint_style)
+        layout.addWidget(apps_hint)
+
+        filter_row = QHBoxLayout()
+        self.input_search_apps = QLineEdit()
+        self.input_search_apps.setPlaceholderText("🔍 搜尋應用程式（名稱、發行商、來源或類別）...")
+        self.input_search_apps.textChanged.connect(self._on_filter_apps_list)
+        filter_row.addWidget(self.input_search_apps, stretch=1)
+
+        btn_rescan_apps = QPushButton("🔄 重新掃描本機程式")
+        btn_rescan_apps.setObjectName("secondaryBtn")
+        btn_rescan_apps.clicked.connect(lambda: self._rescan_and_populate_apps(force_refresh=True))
+        filter_row.addWidget(btn_rescan_apps)
+
+        btn_reset_defaults = QPushButton("↺ 恢復預設（敏感關、一般開）")
+        btn_reset_defaults.setObjectName("secondaryBtn")
+        btn_reset_defaults.setToolTip("清除手動設定：敏感程式關閉、一般程式開啟")
+        btn_reset_defaults.clicked.connect(self._on_reset_apps_defaults)
+        filter_row.addWidget(btn_reset_defaults)
+        layout.addLayout(filter_row)
+
+        self.lbl_apps_count_summary = QLabel("")
+        self.lbl_apps_count_summary.setStyleSheet("color: #38bdf8; font-size: 12px; font-weight: 600;")
+        layout.addWidget(self.lbl_apps_count_summary)
+
+        self.list_allowed_apps = QListWidget()
+        self.list_allowed_apps.setMinimumHeight(380)
+        self.list_allowed_apps.setStyleSheet(
+            "QListWidget { background: #1c202c; border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; color: #f1f5f9; padding: 4px; }"
+            "QListWidget::item { padding: 5px 6px; border-bottom: 1px solid rgba(255,255,255,0.05); }"
+            "QListWidget::item:hover { background: rgba(56, 189, 248, 0.12); }"
+        )
+        self.list_allowed_apps.itemChanged.connect(self._on_app_switch_toggled)
+        layout.addWidget(self.list_allowed_apps, stretch=1)
+
+        apps_row = QHBoxLayout()
+        self.combo_add_app = QComboBox()
+        self.combo_add_app.setEditable(True)
+        for key, (display, _words) in KNOWN_APPS.items():
+            self.combo_add_app.addItem(display, key)
+        self.combo_add_app.setCurrentIndex(-1)
+        self.combo_add_app.lineEdit().setPlaceholderText("清單沒列出的免安裝程式：輸入名稱或 .exe 路徑手動加入並開啟")
+        apps_row.addWidget(self.combo_add_app, stretch=1)
+        btn_add_app = QPushButton("＋ 手動加入並開啟")
+        btn_add_app.setObjectName("secondaryBtn")
+        btn_add_app.clicked.connect(self._on_add_allowed_app)
+        apps_row.addWidget(btn_add_app)
+        layout.addLayout(apps_row)
+
+        scroll.setWidget(content)
+        return scroll
+
     def _create_addons_tab(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -881,8 +1097,13 @@ class SettingsDialog(QDialog):
         )
         s_lay = QVBoxLayout(s_card)
         s_top = QHBoxLayout()
-        if shield_installed and shield_licensed:
+        shield_entry = addon_module_manager._load_state().get("enabled", {}).get("official_security_shield")
+        shield_pref_on = bool(shield_entry.get("enabled", True)) if isinstance(shield_entry, dict) else True
+        shield_effective_on = bool(shield_installed and shield_licensed and shield_pref_on)
+        if shield_effective_on:
             s_badge = "<span style='color:#10b981;font-weight:700;'>🟢 已安裝並通過 Ed25519 授權</span>"
+        elif shield_installed and shield_licensed:
+            s_badge = "<span style='color:#94a3b8;font-weight:700;'>⚪ 已授權（目前已停用）</span>"
         elif shield_installed:
             s_badge = f"<span style='color:#f59e0b;font-weight:700;'>🔒 已安裝但未授權（{shield_reason}）</span>"
         else:
@@ -891,7 +1112,18 @@ class SettingsDialog(QDialog):
             f"<span style='font-size:13.5px;font-weight:700;color:#f1f5f9'>🛡️ Security Shield DLC（進階防護套件）</span> — {s_badge}"
         )
         s_top.addWidget(s_lbl, stretch=1)
-        if not shield_licensed:
+        if shield_installed and shield_licensed:
+            btn_toggle_s = QPushButton("⏹️ 停用模組" if shield_effective_on else "🚀 啟用模組")
+            btn_toggle_s.setObjectName("secondaryBtn" if shield_effective_on else "primaryBtn")
+            btn_toggle_s.clicked.connect(
+                lambda _chk=False, en=(not shield_effective_on): (
+                    addon_module_manager.set_official_shield_enabled(en, settings_manager=self.settings_manager),
+                    self._refresh_addons_ui(),
+                    self.sig_dlc_changed.emit(),
+                )
+            )
+            s_top.addWidget(btn_toggle_s)
+        elif not shield_licensed:
             btn_go = QPushButton("🌐 前往官網兌換")
             btn_go.setObjectName("primaryBtn")
             btn_go.clicked.connect(self._on_open_dlc_redeem_page)
@@ -902,6 +1134,16 @@ class SettingsDialog(QDialog):
             btn_rm_shield.clicked.connect(self._on_delete_official_security_dlc)
             s_top.addWidget(btn_rm_shield)
         s_lay.addLayout(s_top)
+        self._append_addon_subfeatures_panel(
+            s_lay,
+            "official_security_shield",
+            shield_effective_on,
+            locked_hint=(
+                "🔒 尚未解鎖授權：完成授權驗證並啟用後，才會展開獨立子功能開關。"
+                if (shield_installed and not shield_licensed)
+                else ("⚪ 尚未安裝套件。" if not shield_installed else "⚪ 模組目前已停用：啟用後即可單獨控制旗下子功能。")
+            ),
+        )
         self.addons_list_layout.addWidget(s_card)
 
         modules = addon_module_manager.discover_modules()
@@ -945,7 +1187,96 @@ class SettingsDialog(QDialog):
             lbl_sum.setStyleSheet("color: #cbd5e1; font-size: 12px;")
             c_lay.addWidget(lbl_sum)
 
+            self._append_addon_subfeatures_panel(c_lay, str(mod.get("id") or ""), is_en)
+
             self.addons_list_layout.addWidget(card)
+
+        if hasattr(self, "grp_security_features"):
+            self.grp_security_features.setVisible(bool(addon_module_manager.is_guardian_enabled(self.settings_manager)))
+
+    def _append_addon_subfeatures_panel(
+        self,
+        parent_layout: QVBoxLayout,
+        mod_id: str,
+        is_enabled: bool,
+        locked_hint: str = "",
+    ):
+        """僅在模組已解鎖且啟用時展開獨立子功能開關；未啟用／未授權時僅顯示簡短狀態提示，不展開勾選清單。"""
+        if not mod_id:
+            return
+        raw_cfg = self.settings_manager.get_raw() if self.settings_manager else {}
+        subfeatures = addon_module_manager.get_module_subfeatures(mod_id, settings_raw=raw_cfg)
+        if not subfeatures:
+            return
+
+        if not is_enabled:
+            msg = locked_hint or f"⚪ 模組目前未啟用（啟用後即可展開並獨立控制旗下 {len(subfeatures)} 項子功能）"
+            lbl_locked = QLabel(f"<span style='color:#64748b; font-size:11.5px;'>{msg}</span>")
+            lbl_locked.setTextFormat(Qt.RichText)
+            lbl_locked.setWordWrap(True)
+            parent_layout.addWidget(lbl_locked)
+            return
+
+        sub_box = QFrame()
+        sub_box.setStyleSheet(
+            "QFrame { background: #101522; border: 1px solid rgba(148,163,184,0.2); border-radius: 6px; padding: 6px; }"
+        )
+        sub_lay = QVBoxLayout(sub_box)
+        sub_lay.setContentsMargins(6, 4, 6, 4)
+        sub_lay.setSpacing(4)
+
+        hdr_row = QHBoxLayout()
+        hdr = QLabel("<span style='color:#93c5fd; font-size:11.5px; font-weight:700;'>⚙️ 獨立子功能開關</span>")
+        hdr.setTextFormat(Qt.RichText)
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch()
+
+        checkboxes = []
+        btn_all_on = QPushButton("全開")
+        btn_all_on.setObjectName("secondaryBtn")
+        btn_all_on.setFixedHeight(22)
+        btn_all_on.setToolTip("一次開啟此模組所有子功能")
+        btn_all_off = QPushButton("全關")
+        btn_all_off.setObjectName("secondaryBtn")
+        btn_all_off.setFixedHeight(22)
+        btn_all_off.setToolTip("一次關閉此模組所有子功能")
+        btn_all_on.clicked.connect(lambda: [cb.setChecked(True) for cb in checkboxes])
+        btn_all_off.clicked.connect(lambda: [cb.setChecked(False) for cb in checkboxes])
+        hdr_row.addWidget(btn_all_on)
+        hdr_row.addWidget(btn_all_off)
+        sub_lay.addLayout(hdr_row)
+
+        for sf in subfeatures:
+            cb = QCheckBox(sf.get("label") or sf["key"])
+            cb.setChecked(bool(sf.get("enabled", True)))
+            if sf.get("description"):
+                cb.setToolTip(str(sf["description"]))
+            cb.setStyleSheet("QCheckBox { color: #e2e8f0; font-size: 12px; }")
+
+            def _on_sub_toggled(checked, m=mod_id, item=sf):
+                addon_module_manager.set_subfeature_enabled(m, item["key"], bool(checked))
+                if m in ("guardian", "guardian-antimalware", "official_security_shield"):
+                    for other in ("guardian", "guardian-antimalware", "official_security_shield"):
+                        if other != m:
+                            addon_module_manager.set_subfeature_enabled(other, item["key"], bool(checked))
+                    if self.settings_manager and item.get("parent") and item.get("child"):
+                        try:
+                            cur = self.settings_manager.get_raw()
+                            sm_cfg = cur.setdefault("security_modules", {})
+                            sm_cfg.setdefault(item["parent"], {})[item["child"]] = bool(checked)
+                            perms = cur.setdefault("permissions", {})
+                            feats = perms.setdefault("features", {})
+                            feats[f"{item['parent']}.{item['child']}"] = bool(checked)
+                            self.settings_manager.save()
+                        except Exception:
+                            pass
+                self.sig_dlc_changed.emit()
+
+            cb.toggled.connect(_on_sub_toggled)
+            checkboxes.append(cb)
+            sub_lay.addWidget(cb)
+
+        parent_layout.addWidget(sub_box)
 
     def _show_addon_consent_dialog(self, mod: Dict[str, Any], view_only: bool = False) -> bool:
         perms = mod.get("permissions") or []
@@ -991,6 +1322,7 @@ class SettingsDialog(QDialog):
                 QMessageBox.warning(self, "無法啟用", f"🔒 {res.get('error', '請先解鎖授權')}")
                 return
             self._refresh_addons_ui()
+            self.sig_dlc_changed.emit()
             QMessageBox.information(
                 self,
                 "選配模組已啟用",
@@ -1016,6 +1348,7 @@ class SettingsDialog(QDialog):
         else:
             addon_module_manager.set_module_enabled(mod_id, False)
             self._refresh_addons_ui()
+            self.sig_dlc_changed.emit()
             QMessageBox.information(self, "選配模組已停用", f"已停用「{mod.get('name')}」（您的歷史資料仍安全保留於 user_profile/）。")
 
     def _on_import_external_addon(self):
@@ -1160,15 +1493,17 @@ class SettingsDialog(QDialog):
             save_dlc_content_key(dlc_id, ckey, settings_manager=self.settings_manager)
         self._refresh_addons_ui()
         if v_ok:
+            self.sig_dlc_changed.emit()
             QMessageBox.information(self, "解鎖成功", f"🎉 已通過後端核銷並驗章解鎖模組：{v_payload.get('dlc_id', dlc_id)}")
         else:
             QMessageBox.warning(self, "驗章失敗", f"❌ {v_msg}")
 
     def _on_import_dlc_package_or_license(self):
+        from core import runtime_paths as _rp
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "選擇官網下載的 DLC 壓縮包或授權檔",
-            str(Path.home() / "Downloads"),
+            str(_rp.downloads_dir()),
             "DLC / 授權檔 (*.zip *.json *.lic *.txt);;All Files (*)",
         )
         if not chosen:
@@ -1176,12 +1511,14 @@ class SettingsDialog(QDialog):
         ok, msg = self._install_dlc_from_path(Path(chosen))
         self._refresh_addons_ui()
         if ok:
+            self.sig_dlc_changed.emit()
             QMessageBox.information(self, "DLC 匯入成功", f"🎉 {msg}")
         else:
             QMessageBox.warning(self, "DLC 匯入失敗", f"❌ {msg}")
 
     def _on_scan_downloads_for_dlc(self):
-        dl_dir = Path.home() / "Downloads"
+        from core import runtime_paths as _rp
+        dl_dir = _rp.downloads_dir()
         if not dl_dir.exists():
             QMessageBox.information(self, "掃描結果", "找不到使用者的「下載」資料夾。")
             return
@@ -1209,6 +1546,7 @@ class SettingsDialog(QDialog):
             ok, msg = self._install_dlc_from_path(latest)
             self._refresh_addons_ui()
             if ok:
+                self.sig_dlc_changed.emit()
                 QMessageBox.information(self, "套用成功", f"🎉 {msg}")
             else:
                 QMessageBox.warning(self, "套用失敗", f"❌ {msg}")
@@ -1231,6 +1569,7 @@ class SettingsDialog(QDialog):
         if mod_dir.exists() and mod_dir.is_dir():
             shutil.rmtree(mod_dir, ignore_errors=True)
         self._refresh_addons_ui()
+        self.sig_dlc_changed.emit()
         QMessageBox.information(self, "模組已移除", f"🗑️ 已刪除模組「{mod_name}」。")
 
     def _on_delete_official_security_dlc(self):
@@ -1249,7 +1588,8 @@ class SettingsDialog(QDialog):
             return
         if shield_dir.exists():
             shutil.rmtree(shield_dir, ignore_errors=True)
-        lic_file = base_dir / "data" / "dlc_licenses.json"
+        from core import runtime_paths as _rp_user  # DLC 授權屬於使用者資料
+        lic_file = _rp_user.writable_data_dir() / "dlc_licenses.json"
         if lic_file.exists():
             try:
                 data = json.loads(lic_file.read_text(encoding="utf-8"))
@@ -1258,6 +1598,7 @@ class SettingsDialog(QDialog):
             except Exception:
                 pass
         self._refresh_addons_ui()
+        self.sig_dlc_changed.emit()
         QMessageBox.information(self, "已移除", "🗑️ 已刪除本機 Security Shield DLC。")
 
     def _load_permissions_to_ui(self):
@@ -1271,6 +1612,13 @@ class SettingsDialog(QDialog):
             chk.setChecked(bool(perms["google_scopes"].get(key, True)))
         for key, combo in self.perm_agent_combos.items():
             idx = combo.findData(perms["agent"].get(key, ALLOW))
+            combo.setCurrentIndex(max(idx, 0))
+        self.chk_precedent_auto.setChecked(
+            bool((raw.get("permissions") or {}).get("precedent_auto_approve", True)))
+        for combo, key, dflt in ((self.combo_governance, "governance_level", "balanced"),
+                                 (self.combo_answer_verify, "answer_verification", ""),
+                                 (self.combo_ensemble, "ensemble_voting", "")):
+            idx = combo.findData(str(raw.get(key) or dflt))
             combo.setCurrentIndex(max(idx, 0))
         for key, chk in self.perm_feature_checks.items():
             chk.setChecked(bool(perms["features"].get(key, True)))
@@ -1286,9 +1634,11 @@ class SettingsDialog(QDialog):
         source: str = "",
         publisher: str = "",
         is_google: bool = False,
+        sensitive: str = "",
     ) -> str:
         status = "🟢 [開啟]" if checked else "⚪ [關閉]"
         g_tag = " 🌐 Google" if is_google else ""
+        g_tag += f" 🔒 敏感：{sensitive}" if sensitive else ""
         meta_parts = [p for p in (source, publisher) if p]
         meta_str = f"  —  {' · '.join(meta_parts)}" if meta_parts else ""
         return f"{status}{g_tag}  {name}{meta_str}"
@@ -1297,6 +1647,9 @@ class SettingsDialog(QDialog):
         raw = raw_settings if raw_settings is not None else self.settings_manager.get_raw()
         eff_allowed = compute_effective_allowed_apps(raw)
         allowed_keys = {a["key"] for a in eff_allowed if a.get("key")}
+        denied_keys = perm_denied_apps(raw)
+        _apps_sec = ((raw or {}).get("permissions") or {}).get("apps") or {}
+        manual_allowed = {a.get("key") for a in (_apps_sec.get("allowed") or []) if isinstance(a, dict)}
 
         scanned = scan_all_local_apps(force_refresh=force_refresh)
         self.list_allowed_apps.blockSignals(True)
@@ -1310,7 +1663,13 @@ class SettingsDialog(QDialog):
                 source = app.get("source") or "本機應用程式"
                 publisher = app.get("publisher") or ""
                 is_g = bool(app.get("is_google"))
-                is_checked = key in allowed_keys
+                sens = sensitive_category(key, name, publisher)
+                if key in denied_keys:
+                    is_checked = False
+                elif key in manual_allowed:
+                    is_checked = True
+                else:
+                    is_checked = sens is None
                 self._insert_app_switch_item(
                     key=key,
                     name=name,
@@ -1319,6 +1678,7 @@ class SettingsDialog(QDialog):
                     publisher=publisher,
                     is_google=is_g,
                     launch_target=app.get("launch_target", ""),
+                    sensitive=sens[1] if sens else "",
                 )
 
             # 若使用者曾手動加入過不在掃描清單中的自訂程式，也一併保留顯示
@@ -1351,9 +1711,11 @@ class SettingsDialog(QDialog):
         publisher: str = "",
         is_google: bool = False,
         launch_target: str = "",
+        sensitive: str = "",
     ):
         item = QListWidgetItem(
-            self._format_app_switch_label(name, checked, source=source, publisher=publisher, is_google=is_google)
+            self._format_app_switch_label(name, checked, source=source, publisher=publisher, is_google=is_google,
+                                          sensitive=sensitive)
         )
         item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
         item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
@@ -1362,8 +1724,12 @@ class SettingsDialog(QDialog):
         item.setData(Qt.UserRole + 2, source)
         item.setData(Qt.UserRole + 3, publisher)
         item.setData(Qt.UserRole + 4, bool(is_google))
+        item.setData(Qt.UserRole + 5, sensitive)
+        tip = f"應用程式：{name}\n識別碼：{key}"
+        tip += f"\n類別：🔒 敏感（{sensitive}），預設關閉" if sensitive else "\n類別：一般程式，預設開啟"
         if launch_target:
-            item.setToolTip(f"應用程式：{name}\n識別碼：{key}\n執行目標：{launch_target}")
+            tip += f"\n執行目標：{launch_target}"
+        item.setToolTip(tip)
         self.list_allowed_apps.addItem(item)
 
     def _on_app_switch_toggled(self, item: QListWidgetItem):
@@ -1372,9 +1738,11 @@ class SettingsDialog(QDialog):
         source = item.data(Qt.UserRole + 2) or ""
         publisher = item.data(Qt.UserRole + 3) or ""
         is_g = bool(item.data(Qt.UserRole + 4))
+        sens = item.data(Qt.UserRole + 5) or ""
         self.list_allowed_apps.blockSignals(True)
         try:
-            item.setText(self._format_app_switch_label(name, checked, source=source, publisher=publisher, is_google=is_g))
+            item.setText(self._format_app_switch_label(name, checked, source=source, publisher=publisher,
+                                                       is_google=is_g, sensitive=sens))
         finally:
             self.list_allowed_apps.blockSignals(False)
         self._update_apps_summary_label()
@@ -1386,8 +1754,10 @@ class SettingsDialog(QDialog):
         enabled_cnt = sum(
             1 for i in range(total) if self.list_allowed_apps.item(i).checkState() == Qt.Checked
         )
+        sens_cnt = sum(1 for i in range(total) if self.list_allowed_apps.item(i).data(Qt.UserRole + 5))
         self.lbl_apps_count_summary.setText(
-            f"📦 已自動讀取本機 {total} 款應用程式 ｜ 🟢 目前已開啟 {enabled_cnt} 款 ‧ ⚪ 已關閉 {total - enabled_cnt} 款（預設僅開啟 Google）"
+            f"📦 已自動讀取本機 {total} 款應用程式 ｜ 🟢 已開啟 {enabled_cnt} 款 ‧ ⚪ 已關閉 {total - enabled_cnt} 款"
+            f"（其中 🔒 敏感 {sens_cnt} 款，預設關閉）"
         )
 
     def _on_filter_apps_list(self, text: str):
@@ -1399,21 +1769,26 @@ class SettingsDialog(QDialog):
                 str(it.data(Qt.UserRole + 1) or ""),
                 str(it.data(Qt.UserRole + 2) or ""),
                 str(it.data(Qt.UserRole + 3) or ""),
+                str(it.data(Qt.UserRole + 5) or ""),
                 str(it.toolTip() or ""),
             ]).lower()
             it.setHidden(bool(q and q not in haystack))
 
-    def _on_reset_apps_google_only(self):
+    def _on_reset_apps_defaults(self):
+        """恢復預設：敏感程式關閉、一般程式開啟。"""
         self.list_allowed_apps.blockSignals(True)
         try:
             for i in range(self.list_allowed_apps.count()):
                 it = self.list_allowed_apps.item(i)
                 is_g = bool(it.data(Qt.UserRole + 4))
-                it.setCheckState(Qt.Checked if is_g else Qt.Unchecked)
+                sens = it.data(Qt.UserRole + 5) or ""
+                on = not sens
+                it.setCheckState(Qt.Checked if on else Qt.Unchecked)
                 name = it.data(Qt.UserRole + 1) or ""
                 source = it.data(Qt.UserRole + 2) or ""
                 publisher = it.data(Qt.UserRole + 3) or ""
-                it.setText(self._format_app_switch_label(name, is_g, source=source, publisher=publisher, is_google=is_g))
+                it.setText(self._format_app_switch_label(name, on, source=source, publisher=publisher,
+                                                         is_google=is_g, sensitive=sens))
         finally:
             self.list_allowed_apps.blockSignals(False)
         self._update_apps_summary_label()
@@ -1451,6 +1826,8 @@ class SettingsDialog(QDialog):
             item.setCheckState(Qt.Unchecked)
 
     def _collect_permissions(self) -> Dict[str, Any]:
+        # 只存「跟預設不同」的選擇：敏感程式被打開 → allowed；一般程式被關掉 → denied。
+        # 這樣之後新安裝的程式仍會套用預設（敏感關、一般開）。手動加入的程式一律記在 allowed。
         allowed_list = []
         denied_list = []
         for i in range(self.list_allowed_apps.count()):
@@ -1459,19 +1836,26 @@ class SettingsDialog(QDialog):
             name = item.data(Qt.UserRole + 1)
             if not key:
                 continue
-            if item.checkState() == Qt.Checked:
+            on = item.checkState() == Qt.Checked
+            default_on = not (item.data(Qt.UserRole + 5) or "")
+            manual = (item.data(Qt.UserRole + 2) or "") in ("手動加入", "自訂加入")
+            if on and (manual or not default_on):
                 allowed_list.append({"key": key, "name": name})
-            else:
+            elif not on and (default_on or manual):
                 denied_list.append(key)
         return {
             "google_scopes": {k: c.isChecked() for k, c in self.perm_google_checks.items()},
             "agent": {k: c.currentData() for k, c in self.perm_agent_combos.items()},
             "features": {k: c.isChecked() for k, c in self.perm_feature_checks.items()},
             "apps": {"allowed": allowed_list, "denied": denied_list},
+            "precedent_auto_approve": self.chk_precedent_auto.isChecked(),
         }
 
     def _on_apply_google_scopes(self):
+        import copy as _copy
+        before_raw = _copy.deepcopy(self.settings_manager.get_raw())
         self.settings_manager.update_settings({"permissions": self._collect_permissions()})
+        self._note_newly_allowed_apps(before_raw)
         if not enabled_google_scopes(self.settings_manager.get_raw()):
             QMessageBox.warning(self, "Google 功能權限", "至少要勾選一項 Google 功能才能登入。")
             return
@@ -1705,6 +2089,13 @@ class SettingsDialog(QDialog):
         # 開機自啟動
         self.chk_autostart.setChecked(bool(data.get("autostart_enabled", True)))
 
+        # 智慧路由最後手段
+        from core.settings_manager import routing_settings
+        rs = routing_settings(data)
+        self.chk_short_budget.setChecked(bool(rs["short_budget_enabled"]))
+        self.spin_short_budget.setValue(int(rs["short_budget_min_tokens"]))
+        self.spin_short_budget.setEnabled(bool(rs["short_budget_enabled"]))
+
         # Discord
         disc = data.get("discord", {})
         self.chk_discord_enabled.setChecked(bool(disc.get("enabled", False)))
@@ -1712,6 +2103,20 @@ class SettingsDialog(QDialog):
         self.input_dc_webhook.setText(str(disc.get("webhook_url", "")))
         if disc.get("bot_token_masked"):
             self.input_dc_token.setPlaceholderText(f"已儲存 ({disc.get('bot_token_masked')})")
+
+        # Telegram／Webhook
+        tg = data.get("telegram") or {}
+        self.chk_tg_enabled.setChecked(bool(tg.get("enabled", False)))
+        self.input_tg_chats.setText(", ".join(str(x) for x in tg.get("allowed_chat_ids") or []))
+        self.chk_tg_security.setChecked(bool(tg.get("notify_on_security", True)))
+        if tg.get("has_bot_token"):
+            self.input_tg_token.setPlaceholderText("已儲存（要換才重新貼上）")
+        wh = data.get("webhook") or {}
+        self.chk_wh_enabled.setChecked(bool(wh.get("enabled", False)))
+        self.input_wh_host.setText(str(wh.get("host") or "127.0.0.1"))
+        self.spin_wh_port.setValue(int(wh.get("port") or 8765))
+        self.input_wh_instructions.setText(str(wh.get("instructions") or ""))
+        self.chk_wh_task_field.setChecked(bool(wh.get("allow_task_field", False)))
 
         # 安全 PIN
         sec = data.get("security", {})
@@ -1729,7 +2134,10 @@ class SettingsDialog(QDialog):
         self._load_permissions_to_ui()
 
     def _refresh_api_summary(self):
-        if self.api_manager:
+        if getattr(self, "embedded_api_panel", None) is not None:
+            self.embedded_api_panel.refresh_table_metrics()
+            return
+        if self.api_manager and hasattr(self, "lbl_api_summary"):
             providers = self.api_manager.get_providers(mask_keys=True)
             active_count = len(providers)
             with_key = sum(1 for p in providers if p.get("has_key"))
@@ -1755,6 +2163,31 @@ class SettingsDialog(QDialog):
         self.sig_language_changed.emit(lang_code)
         self.retranslate_ui()
 
+    def _sync_section_combo(self):
+        """下拉選單的項目跟分頁名稱保持一致（換語言後也會更新）。"""
+        combo = getattr(self, "combo_section", None)
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        for i in range(self.tabs.count()):
+            combo.addItem(self.tabs.tabText(i))
+        combo.setCurrentIndex(self.tabs.currentIndex())
+        combo.blockSignals(False)
+
+    def _on_section_chosen(self, index: int):
+        if 0 <= index < self.tabs.count() and index != self.tabs.currentIndex():
+            self.tabs.setCurrentIndex(index)
+
+    def _on_tab_changed(self, index: int):
+        combo = getattr(self, "combo_section", None)
+        if combo is not None and combo.currentIndex() != index:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+        if index == 1 and getattr(self, "embedded_api_panel", None) is not None:
+            self.embedded_api_panel.refresh_table_metrics()
+
     def retranslate_ui(self):
         """更新本對話框所有元件字串"""
         self.setWindowTitle(t("settings_title"))
@@ -1764,6 +2197,7 @@ class SettingsDialog(QDialog):
         self.tabs.setTabText(2, t("settings_tab_discord"))
         self.tabs.setTabText(3, t("settings_tab_security"))
         self.tabs.setTabText(4, t("settings_tab_dnd"))
+        self._sync_section_combo()
 
         self.grp_lang.setTitle(t("lang_group_title"))
         self.lbl_lang.setText(t("lang_label"))
@@ -1790,6 +2224,20 @@ class SettingsDialog(QDialog):
         self.btn_cancel.setText(t("btn_cancel"))
         self.btn_save.setText(t("btn_save_settings"))
 
+    def _note_newly_allowed_apps(self, before_raw: Dict[str, Any]) -> None:
+        """原本沒開、這次才打開權限的程式：標成「待學習」，agent 第一次用它之前會先學會介面再實際操作。"""
+        try:
+            from core import app_auto_mapper
+            apps = []
+            for i in range(self.list_allowed_apps.count()):
+                it = self.list_allowed_apps.item(i)
+                if it.data(Qt.UserRole):
+                    apps.append((it.data(Qt.UserRole), it.data(Qt.UserRole + 1) or it.data(Qt.UserRole),
+                                 it.data(Qt.UserRole + 3) or ""))
+            app_auto_mapper.note_newly_allowed_apps(before_raw, self.settings_manager.get_raw(), apps)
+        except Exception:
+            pass
+
     def save_settings(self):
         """收集設定並持久化寫入 settings.json"""
         selected_lang = self.combo_lang.currentData()
@@ -1813,6 +2261,26 @@ class SettingsDialog(QDialog):
                 "protect_homework_focus": self.chk_dnd_homework.isChecked(),
             },
             "permissions": self._collect_permissions(),
+            "telegram": {
+                "enabled": self.chk_tg_enabled.isChecked(),
+                "bot_token": self.input_tg_token.text().strip(),
+                "allowed_chat_ids": self.input_tg_chats.text(),
+                "notify_on_security": self.chk_tg_security.isChecked(),
+            },
+            "webhook": {
+                "enabled": self.chk_wh_enabled.isChecked(),
+                "host": self.input_wh_host.text().strip() or "127.0.0.1",
+                "port": int(self.spin_wh_port.value()),
+                "instructions": self.input_wh_instructions.text().strip(),
+                "allow_task_field": self.chk_wh_task_field.isChecked(),
+            },
+            "governance_level": self.combo_governance.currentData() or "balanced",
+            "answer_verification": self.combo_answer_verify.currentData() or "",
+            "ensemble_voting": self.combo_ensemble.currentData() or "",
+            "routing": {
+                "short_budget_enabled": self.chk_short_budget.isChecked(),
+                "short_budget_min_tokens": int(self.spin_short_budget.value()),
+            },
         }
 
         # Discord Token
@@ -1825,8 +2293,11 @@ class SettingsDialog(QDialog):
         if new_pin:
             payload["security"]["new_pin"] = new_pin
 
-        # 更新 settings_manager
+        # 更新 settings_manager（先記下舊的應用程式權限，存完比對哪些程式是這次才打開的）
+        import copy as _copy
+        before_raw = _copy.deepcopy(self.settings_manager.get_raw())
         self.settings_manager.update_settings(payload)
+        self._note_newly_allowed_apps(before_raw)
 
         # 設定開機自啟
         try:

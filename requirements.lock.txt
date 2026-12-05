@@ -1,0 +1,18 @@
+# Syntra 商用部署鎖定版本清單（自動由實測通過環境產出）
+fastapi==0.110.0
+uvicorn==0.29.0
+websockets==15.0.1
+httpx==0.28.1
+beautifulsoup4==4.12.3
+pillow==12.1.1
+pypdf==6.21.4
+numpy==2.4.0
+psutil==7.2.2
+pydantic==2.6.4
+PyYAML==6.0.3
+cryptography==46.0.6
+pywin32==311; sys_platform == 'win32'
+pynput==1.8.1; sys_platform == 'win32'
+PyQt5==5.15.11; sys_platform == 'win32'
+uiautomation==2.0.29; sys_platform == 'win32'
+windows-capture==2.0.1; sys_platform == 'win32'

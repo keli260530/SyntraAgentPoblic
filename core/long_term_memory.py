@@ -15,8 +15,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-MAX_ITEMS = 200
+MAX_ITEMS = 2_000          # 有相關度召回後可以存比較多
 PROMPT_MAX_CHARS = 2_000
+RECENT_ALWAYS = 8          # 召回模式下一定附上的最新幾筆
 
 TOOL_SPECS: List[Dict[str, Any]] = [
     {"name": "memory_save",
@@ -32,9 +33,14 @@ TOOL_SPECS: List[Dict[str, Any]] = [
     {"name": "memory_list",
      "description": "列出目前所有長期記憶（含 id）。",
      "parameters": {"type": "object", "properties": {}}},
+    {"name": "memory_search",
+     "description": "用關鍵字在長期記憶裡找相關的事（記憶很多、這輪沒自動附上時用）。",
+     "parameters": {"type": "object", "properties": {
+         "query": {"type": "string", "description": "要找的內容，例如：報告格式、專案路徑"},
+         "limit": {"type": "integer", "description": "最多幾筆，預設 10"}}, "required": ["query"]}},
 ]
 TOOL_NAMES = {t["name"] for t in TOOL_SPECS}
-READ_ONLY = {"memory_list"}
+READ_ONLY = {"memory_list", "memory_search"}
 
 
 def _norm(s: str) -> str:
@@ -43,9 +49,16 @@ def _norm(s: str) -> str:
 
 class LongTermMemory:
     def __init__(self, path: Optional[Path] = None, sanitize: Optional[Callable[[str], str]] = None):
-        self.path = path or (Path(__file__).resolve().parent.parent / "data" / "long_term_memory.json")
+        self._uses_default_profile = path is None
+        if path is None:
+            from core.user_data_vault import user_vault
+            self.path = user_vault.long_term_memory_file
+        else:
+            self.path = Path(path)
         self.sanitize = sanitize or (lambda s: s)
         self._lock = threading.Lock()
+        self.recall_query = ""     # 這一輪使用者的問題（agent_turn 組 Prompt 前設定），用來挑相關記憶
+        self._index = None         # (檔案簽章, 記憶體內 sqlite 連線)
 
     def _load(self) -> List[Dict[str, Any]]:
         try:
@@ -91,10 +104,100 @@ class LongTermMemory:
                 self._save(keep)
         return len(gone), gone
 
-    def as_prompt(self) -> str:
+    # ---- 相關度召回（SQLite FTS5 trigram，記憶體內索引，檔案改了才重建）----------------
+    def _fts(self, items: List[Dict[str, Any]]):
+        import sqlite3
+        try:
+            st = self.path.stat()
+            sig = (st.st_mtime_ns, st.st_size, len(items))
+        except OSError:
+            sig = (0, 0, len(items))
+        if self._index and self._index[0] == sig:
+            return self._index[1]
+        con = sqlite3.connect(":memory:", check_same_thread=False)
+        try:
+            con.execute("CREATE VIRTUAL TABLE m USING fts5(id UNINDEXED, text, tokenize='trigram')")
+        except sqlite3.OperationalError:
+            con.execute("CREATE VIRTUAL TABLE m USING fts5(id UNINDEXED, text)")
+        con.executemany("INSERT INTO m(id, text) VALUES (?, ?)", [(i["id"], i["text"]) for i in items])
+        self._index = (sig, con)
+        return con
+
+    @staticmethod
+    def _query_terms(q: str) -> Tuple[List[str], List[str]]:
+        """拆出 FTS 查詢用的片段：英數詞（≥3 字）＋中文每 3 字一段；另外回傳 2 字中文詞做子字串比對。"""
+        import re
+        terms: List[str] = []
+        shorts: List[str] = []
+        for w in re.findall(r"[A-Za-z0-9_.\-]+|[㐀-鿿豈-﫿]+", q or ""):
+            if w[0].isascii():
+                if len(w) >= 3:
+                    terms.append(w)
+            else:
+                if len(w) >= 3:
+                    terms += [w[k:k + 3] for k in range(len(w) - 2)]
+                shorts += [w[k:k + 2] for k in range(len(w) - 1)]   # 中文雙字詞（週報、主題）
+        return list(dict.fromkeys(terms))[:40], shorts
+
+    def search(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """依相關度排序的記憶（任一片段命中即可，bm25 排序）。"""
+        import sqlite3
+        items = self.list()
+        if not items or not (query or "").strip():
+            return []
+        terms, shorts = self._query_terms(query)
+        by_id = {i["id"]: i for i in items}
+        hits: List[Dict[str, Any]] = []
+        if terms:
+            expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+            try:
+                with self._lock:
+                    con = self._fts(items)
+                    rows = con.execute("SELECT id FROM m WHERE m MATCH ? ORDER BY bm25(m) LIMIT ?",
+                                       (expr, int(limit))).fetchall()
+                hits = [by_id[r[0]] for r in rows if r[0] in by_id]
+            except sqlite3.Error:
+                hits = []
+        if len(hits) < limit and shorts:
+            # 中文雙字詞 trigram 查不到 → 子字串比對，依「越少記憶含有的詞越重要」（IDF）加權排序
+            import math
+            n = len(items)
+            df = {sw: sum(1 for i in items if sw in i["text"]) for sw in set(shorts)}
+            scored = []
+            for idx, i in enumerate(items):
+                if i in hits:
+                    continue
+                score = sum(math.log((n + 1) / (df[sw] + 0.5)) for sw in set(shorts) if df[sw] and sw in i["text"])
+                if score > 0.5:
+                    scored.append((score, idx, i))
+            scored.sort(key=lambda x: (-x[0], -x[1]))
+            hits += [i for _, _, i in scored[: limit - len(hits)]]
+        return hits[:limit]
+
+    def _recall_prompt(self, items: List[Dict[str, Any]], query: str) -> str:
+        picked: List[Dict[str, Any]] = []
+        seen = set()
+        for i in self.search(query, limit=20) + list(reversed(items[-RECENT_ALWAYS:])):
+            if i["id"] not in seen:
+                seen.add(i["id"])
+                picked.append(i)
+        lines, used = [], 0
+        for i in picked:
+            line = f"- {i['text']}"
+            if used + len(line) > PROMPT_MAX_CHARS:
+                break
+            lines.append(line)
+            used += len(line)
+        return (f"[長期記憶：以下是和這次要求最相關的記憶與最近記住的事（共 {len(items)} 筆，需要更多可用 memory_search），"
+                "請自然地遵守，不必複述]\n" + "\n".join(lines))
+
+    def as_prompt(self, query: Optional[str] = None) -> str:
         items = self.list()
         if not items:
             return ""
+        query = self.recall_query if query is None else query
+        if query and sum(len(i["text"]) + 3 for i in items) > PROMPT_MAX_CHARS:
+            return self._recall_prompt(items, query)   # 放不下全部 → 依這一輪的問題召回
         lines, used = [], 0
         for i in reversed(items):  # 新的優先
             line = f"- {i['text']}"
@@ -112,6 +215,9 @@ class LongTermMemory:
         if name == "memory_forget":
             n, gone = self.remove(str(args.get("id", "")))
             return f"✅ 已刪除 {n} 筆：" + "；".join(gone) if n else "ℹ️ 找不到符合的記憶。"
+        if name == "memory_search":
+            hits = self.search(str(args.get("query", "")), int(args.get("limit") or 10))
+            return json.dumps(hits, ensure_ascii=False, indent=1) if hits else "（沒有相關的長期記憶）"
         if name == "memory_list":
             items = self.list()
             return json.dumps(items, ensure_ascii=False, indent=1) if items else "（目前沒有長期記憶）"

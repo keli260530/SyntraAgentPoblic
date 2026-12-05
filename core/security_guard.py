@@ -10,7 +10,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from PIL import Image, ImageDraw
 import win32gui
 
-from core.cdr_engine import CDREngine
 from core.sandbox_executor import SandboxExecutor
 from core.permissions import feature_enabled
 
@@ -20,6 +19,8 @@ def _opt_import(mod_path: str, *names: str):
         return tuple(getattr(mod, n, None) for n in names)
     except Exception:
         return tuple(None for _ in names)
+
+(CDREngine,) = _opt_import("core.cdr_engine", "CDREngine")
 
 (AntivirusScanner,) = _opt_import("core.antivirus_scanner", "AntivirusScanner")
 (ActiveNetworkGuard,) = _opt_import("core.active_network_guard", "ActiveNetworkGuard")
@@ -53,11 +54,20 @@ class _NullSecurityAddon:
     def list_quarantine(self):
         return []
 
+    def get_whitelist(self):
+        return []
+
+    def is_target_whitelisted(self, *_args, **_kwargs):
+        return True
+
+    def evaluate_outbound_connection(self, *_args, **_kwargs):
+        return {"allowed": True, "reason": "主程式基礎模式（未啟用主動網路封鎖 DLC）"}
+
     def verify_canaries(self):
         return True, "未安裝資安防護 DLC"
 
     def scan_active_threats(self):
-        return []
+        return {"threats_count": 0, "threats": []}
 
     def audit_startup_and_persistence(self):
         return {"ok": False, "requires_dlc": True, "entries": []}
@@ -105,9 +115,10 @@ class SecurityGuard:
     ]
 
     CREDENTIAL_LEAK_PATTERNS = [
-        r"api_providers\.json",
-        r"providers\.json",
-        r"settings\.json",
+        # 只比對檔名本身（前面是開頭／空白／路徑分隔／引號）：prod_db_settings.json 這類使用者的一般檔案不算
+        r"(?<![\w.\-])api_providers\.json",
+        r"(?<![\w.\-])providers\.json",
+        r"(?<![\w.\-])settings\.json",
         r"\.env(\.[a-zA-Z0-9_-]+)?\b",
         r"\.ssh/(id_rsa|id_ed25519)",
         r"(print|echo|cat|type|get-content|gc|select-string|grep|findstr).*?(api_key|token|secret|password|credential|providers\.json)",
@@ -115,18 +126,25 @@ class SecurityGuard:
     ]
 
     GENERIC_SECRET_PATTERNS = [
-        # OpenAI / Anthropic / Generic sk-
-        (re.compile(r"\bsk-[a-zA-Z0-9_-]{15,}\b"), "[🔒 REDACTED_API_KEY]"),
-        # Google Gemini API Keys
+        # OpenAI / Anthropic / OpenRouter / Generic sk-
+        (re.compile(r"\bsk-(?:proj-|ant-|or-v1-)?[a-zA-Z0-9_-]{15,}\b"), "[🔒 REDACTED_API_KEY]"),
+        # Google Gemini API Keys & OAuth Client Secrets
         (re.compile(r"\bAIzaSy[a-zA-Z0-9_-]{20,}\b"), "[🔒 REDACTED_GEMINI_KEY]"),
-        # NVIDIA NIM API Keys
-        (re.compile(r"\bnvap-[a-zA-Z0-9_-]{15,}\b"), "[🔒 REDACTED_NVIDIA_KEY]"),
-        # GitHub Tokens
-        (re.compile(r"\bgh[pousr]-[a-zA-Z0-9]{30,}\b"), "[🔒 REDACTED_GITHUB_TOKEN]"),
+        (re.compile(r"\bGOCSPX-[a-zA-Z0-9_-]{15,}\b"), "[🔒 REDACTED_OAUTH_SECRET]"),
+        # NVIDIA NIM / Groq / xAI / HuggingFace API Keys
+        (re.compile(r"\bnvapi-[a-zA-Z0-9_-]{15,}\b"), "[🔒 REDACTED_NVIDIA_KEY]"),
+        (re.compile(r"\bgsk_[a-zA-Z0-9]{20,}\b"), "[🔒 REDACTED_GROQ_KEY]"),
+        (re.compile(r"\bxai-[a-zA-Z0-9]{20,}\b"), "[🔒 REDACTED_XAI_KEY]"),
+        (re.compile(r"\bhf_[a-zA-Z0-9]{20,}\b"), "[🔒 REDACTED_HF_TOKEN]"),
+        # GitHub Classic & Fine-Grained Tokens
+        (re.compile(r"\bgh[pousr]_[a-zA-Z0-9]{20,}\b"), "[🔒 REDACTED_GITHUB_TOKEN]"),
+        (re.compile(r"\bgithub_pat_[a-zA-Z0-9_]{20,}\b"), "[🔒 REDACTED_GITHUB_PAT]"),
         # Discord Bot Tokens
         (re.compile(r"\b[MN][A-Za-z\d]{23,26}\.[\w-]{6}\.[\w-]{27,38}\b"), "[🔒 REDACTED_DISCORD_TOKEN]"),
         # Slack Tokens
         (re.compile(r"\bxox[baprs]-[0-9a-zA-Z-]{10,}\b"), "[🔒 REDACTED_SLACK_TOKEN]"),
+        # JWT / Supabase Service Role Tokens
+        (re.compile(r"\beyJhbGciOi[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"), "[🔒 REDACTED_JWT]"),
         # Bearer Authorization headers
         (re.compile(r"(?i)(bearer\s+)[a-zA-Z0-9_\-\.]{15,}"), r"\1[🔒 REDACTED_BEARER_TOKEN]"),
     ]
@@ -140,55 +158,184 @@ class SecurityGuard:
         self.emergency_stop_triggered = False
         self.execution_mode: str = "default"  # 'request_review', 'default', 'auto', 'turbo'
 
-        # 初始化 CDR、沙箱隔離執行器與可選配之資安防毒 DLC 引擎
-        self.cdr_engine = CDREngine()
+        # 初始化本機沙箱隔離執行器（主程式保留，供 Agent 安全開檔／執行指令）與可選配之資安防毒 DLC 引擎
         self.sandbox_executor = SandboxExecutor()
-        _null = _NullSecurityAddon()
-        self.antivirus_scanner = AntivirusScanner() if AntivirusScanner is not None else _null
-        _cfg = self.settings_manager.get_raw()
         self.disabled_features: List[str] = []
+        self.guardian_dlc_enabled: bool = False
+        self.totp_guard = totp_guard or _NullSecurityAddon()
+        self._init_dlc_engines()
+
+    def shutdown_dlc_sentinels(self) -> None:
+        """安全停止所有資安背景哨兵執行緒並釋放全部檔案防刪鎖／核心防寫鎖，供停用 DLC 或關閉程式時呼叫。"""
+        for attr, stop_names in (
+            ("hyper_sentinel", ("stop_sentinel", "stop")),
+            ("storm_shield", ("stop_storm_sentinel", "stop")),
+            ("anti_takeover", ("stop_takeover_sentinel", "stop")),
+            ("memory_sentinel", ("stop_sentinel", "stop")),
+            ("symbiotic_guardian", ("stop_symbiotic_mesh", "stop")),
+            ("self_defense", ("stop_self_defense", "unlock_all_self_files")),
+            ("integrity_guard", ("unlock_all_kernel_locks",)),
+            ("self_healing", ("stop_healing_sentinel",)),
+        ):
+            obj = getattr(self, attr, None)
+            if obj is None or isinstance(obj, _NullSecurityAddon):
+                continue
+            for m_name in stop_names:
+                fn = getattr(obj, m_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                    break
+            if hasattr(obj, "running"):
+                try:
+                    obj.running = False
+                except Exception:
+                    pass
+
+    def _init_dlc_engines(self) -> None:
+        _null = _NullSecurityAddon()
+        _cfg = self.settings_manager.get_raw()
+        self.disabled_features = []
+
+        # 嚴格檢查資安防護 DLC 是否已解鎖且由使用者明確啟用：
+        # 即使開發機本機目錄存在資安模組 .py 檔，只要 DLC 未啟用／未授權，一律保持關閉（退回 _null）
+        try:
+            from core.addon_module_manager import addon_module_manager as _amm
+            self.guardian_dlc_enabled = bool(_amm.is_guardian_enabled(self.settings_manager))
+        except Exception:
+            self.guardian_dlc_enabled = False
 
         def _on(parent: str, child: str) -> bool:
-            enabled = feature_enabled(_cfg, parent, child)
+            if not self.guardian_dlc_enabled:
+                self.disabled_features.append(f"{parent}.{child}")
+                return False
+            sub_ok = True
+            try:
+                from core.addon_module_manager import addon_module_manager as _amm_sub
+                sub_ok = _amm_sub.is_subfeature_enabled(
+                    "guardian",
+                    f"{parent}.{child}",
+                    default=True,
+                    settings_manager=self.settings_manager,
+                )
+            except Exception:
+                sub_ok = True
+            enabled = sub_ok and feature_enabled(_cfg, parent, child)
             if not enabled:
                 self.disabled_features.append(f"{parent}.{child}")
             return enabled
 
-        if AntivirusScanner is not None and _on("antivirus", "ransomware_canary"):
+        self.cdr_engine = CDREngine() if (self.guardian_dlc_enabled and CDREngine is not None and _on("antivirus", "cdr")) else _null
+        self.antivirus_scanner = AntivirusScanner() if (self.guardian_dlc_enabled and AntivirusScanner is not None) else _null
+        if self.guardian_dlc_enabled and AntivirusScanner is not None and _on("antivirus", "ransomware_canary"):
             self.antivirus_scanner.setup_ransomware_canaries()
 
-        self.network_guard = ActiveNetworkGuard(self.settings_manager, self) if ActiveNetworkGuard is not None else _null
-        self.hyper_sentinel = HyperAntivirusSentinel(self.settings_manager, self) if HyperAntivirusSentinel is not None else _null
-        if HyperAntivirusSentinel is not None and _on("antivirus", "realtime_sentinel"):
+        self.network_guard = ActiveNetworkGuard(self.settings_manager, self) if (self.guardian_dlc_enabled and ActiveNetworkGuard is not None) else _null
+        self.hyper_sentinel = HyperAntivirusSentinel(self.settings_manager, self) if (self.guardian_dlc_enabled and HyperAntivirusSentinel is not None) else _null
+        if self.guardian_dlc_enabled and HyperAntivirusSentinel is not None and _on("antivirus", "realtime_sentinel"):
             self.hyper_sentinel.start_sentinel()
 
-        self.integrity_guard = FileIntegrityGuard(self.settings_manager, self) if FileIntegrityGuard is not None else _null
-        self.kernel_bridge = KernelDriverBridge(self.settings_manager) if KernelDriverBridge is not None else _null
-        self.self_defense = SelfDefenseImmortal(settings_manager=self.settings_manager) if SelfDefenseImmortal is not None else None
+        self.integrity_guard = FileIntegrityGuard(self.settings_manager, self) if (self.guardian_dlc_enabled and FileIntegrityGuard is not None) else _null
+        self.kernel_bridge = KernelDriverBridge(self.settings_manager) if (self.guardian_dlc_enabled and KernelDriverBridge is not None) else _null
+        self.self_defense = SelfDefenseImmortal(settings_manager=self.settings_manager) if (self.guardian_dlc_enabled and SelfDefenseImmortal is not None) else None
 
-        self.storm_shield = MassMalwareStormShield(settings_manager=self.settings_manager, security_guard=self) if MassMalwareStormShield is not None else _null
-        if MassMalwareStormShield is not None and _on("antivirus", "storm_shield"):
+        self.storm_shield = MassMalwareStormShield(settings_manager=self.settings_manager, security_guard=self) if (self.guardian_dlc_enabled and MassMalwareStormShield is not None) else _null
+        if self.guardian_dlc_enabled and MassMalwareStormShield is not None and _on("antivirus", "storm_shield"):
             self.storm_shield.start_storm_sentinel()
 
-        self.anti_takeover = AntiTakeoverGuard(settings_manager=self.settings_manager, security_guard=self) if AntiTakeoverGuard is not None else _null
-        if AntiTakeoverGuard is not None and _on("self_protection", "anti_takeover"):
+        self.anti_takeover = AntiTakeoverGuard(settings_manager=self.settings_manager, security_guard=self) if (self.guardian_dlc_enabled and AntiTakeoverGuard is not None) else _null
+        if self.guardian_dlc_enabled and AntiTakeoverGuard is not None and _on("self_protection", "anti_takeover"):
             self.anti_takeover.start_takeover_sentinel()
 
-        self.memory_sentinel = MemoryInjectionSentinel(settings_manager=self.settings_manager, security_guard=self) if MemoryInjectionSentinel is not None else _null
-        if MemoryInjectionSentinel is not None and _on("antivirus", "memory_injection"):
+        self.memory_sentinel = MemoryInjectionSentinel(settings_manager=self.settings_manager, security_guard=self) if (self.guardian_dlc_enabled and MemoryInjectionSentinel is not None) else _null
+        if self.guardian_dlc_enabled and MemoryInjectionSentinel is not None and _on("antivirus", "memory_injection"):
             self.memory_sentinel.start_sentinel()
 
-        self.predictive_immune = predictive_immune or _null
-        self.threat_hunter = threat_hunter or _null
-        self.citadel = doomsday_citadel or _null
-        self.self_healing = self_healing or _null
-        self.counter_strike = counter_strike or _null
-        self.os_cpr = os_cpr or _null
-        self.byovd_sentinel = byovd_sentinel or _null
-        self.totp_guard = totp_guard or _null
-        self.symbiotic_guardian = AdaptiveSymbioticGuardian(self_defense=self.self_defense) if AdaptiveSymbioticGuardian is not None else _null
-        if AdaptiveSymbioticGuardian is not None and _on("self_protection", "symbiotic_mesh"):
+        symbiotic_sub_on = _on("self_protection", "symbiotic_mesh")
+        self.predictive_immune = (predictive_immune or _null) if self.guardian_dlc_enabled else _null
+        self.threat_hunter = (threat_hunter or _null) if self.guardian_dlc_enabled else _null
+        self.citadel = (doomsday_citadel or _null) if (self.guardian_dlc_enabled and symbiotic_sub_on) else _null
+        self.self_healing = (self_healing or _null) if (self.guardian_dlc_enabled and symbiotic_sub_on) else _null
+        if self.guardian_dlc_enabled and symbiotic_sub_on and self_healing is not None and hasattr(self_healing, "start_healing_sentinel"):
+            self_healing.start_healing_sentinel()
+        elif self_healing is not None and hasattr(self_healing, "stop_healing_sentinel"):
+            self_healing.stop_healing_sentinel()
+        self.counter_strike = (counter_strike or _null) if self.guardian_dlc_enabled else _null
+        self.os_cpr = (os_cpr or _null) if self.guardian_dlc_enabled else _null
+        self.byovd_sentinel = (byovd_sentinel or _null) if self.guardian_dlc_enabled else _null
+        self.symbiotic_guardian = (
+            AdaptiveSymbioticGuardian(self_defense=self.self_defense)
+            if (self.guardian_dlc_enabled and symbiotic_sub_on and AdaptiveSymbioticGuardian is not None)
+            else _null
+        )
+        if self.guardian_dlc_enabled and symbiotic_sub_on and AdaptiveSymbioticGuardian is not None and self.can_enable_symbiotic_protection():
             self.symbiotic_guardian.start_symbiotic_mesh()
+
+    def reload_dlc_state(self) -> None:
+        """在執行期切換 DLC 授權／啟用／子功能開關後，即時重載所有防護引擎（免重啟主程式）。"""
+        self.shutdown_dlc_sentinels()
+        self._init_dlc_engines()
+
+    def can_enable_symbiotic_protection(self) -> bool:
+        """
+        防反鎖狀態機硬閘門：
+        共生防護 / 退出身分驗證機制僅在「四個條件同時成立」時才允許啟動：
+        1. 設定檔明確開啟 self_protection.symbiotic_mesh（預設關閉）且權限樹未關閉
+        2. 資安 DLC 已安裝、通過授權且啟用
+        3. DLC 子功能開關 self_protection.symbiotic_mesh 為開啟狀態
+        4. TOTP 驗證器已完成綁定並通過至少一次真實 6 位數驗證碼測試 (is_bound_confirmed)
+        """
+        try:
+            raw_cfg = self.settings_manager.get_raw()
+            raw_mods = raw_cfg.get("security_modules", {})
+            sp = raw_mods.get("self_protection", {}) if isinstance(raw_mods, dict) else {}
+            if not bool(sp.get("symbiotic_mesh", False)):
+                return False
+            if not feature_enabled(raw_cfg, "self_protection", "symbiotic_mesh"):
+                return False
+        except Exception:
+            return False
+
+        try:
+            from core.addon_module_manager import addon_module_manager
+            if not addon_module_manager.is_guardian_enabled(self.settings_manager):
+                return False
+            if not addon_module_manager.is_subfeature_enabled(
+                "guardian", "self_protection.symbiotic_mesh", default=True, settings_manager=self.settings_manager
+            ):
+                return False
+        except Exception:
+            return False
+
+        try:
+            fn = getattr(self.totp_guard, "is_bound_confirmed", None)
+            if not callable(fn) or not bool(fn()):
+                return False
+        except Exception:
+            return False
+
+        return True
+
+    def activate_symbiotic_protection_if_authorized(self) -> Dict[str, Any]:
+        """狀態機安全啟用入口：明確回傳阻擋原因，杜絕未綁定 TOTP 卻鎖死使用者。"""
+        try:
+            from core.addon_module_manager import addon_module_manager
+            if not addon_module_manager.is_guardian_enabled(self.settings_manager):
+                return {"ok": False, "reason": "dlc_disabled", "message": "資安 DLC 尚未解鎖或啟用，禁止啟動共生防護。"}
+        except Exception:
+            return {"ok": False, "reason": "dlc_disabled", "message": "無法確認資安 DLC 狀態，禁止啟動共生防護。"}
+
+        fn = getattr(self.totp_guard, "is_bound_confirmed", None)
+        if not callable(fn) or not bool(fn()):
+            return {"ok": False, "reason": "totp_not_bound", "message": "身分驗證器 (TOTP) 尚未完成綁定驗證測試，禁止啟動不可關閉防護。"}
+
+        if AdaptiveSymbioticGuardian is None or not hasattr(self.symbiotic_guardian, "start_symbiotic_mesh"):
+            return {"ok": False, "reason": "module_unavailable", "message": "共生防護模組未載入。"}
+
+        self.symbiotic_guardian.start_symbiotic_mesh()
+        return {"ok": True, "reason": "activated", "message": "已通過 DLC 與 TOTP 雙重確認，共生防護已啟動。"}
 
     def set_execution_mode(self, mode: str):
         """設定全局執行/審批模式 ('request_review', 'default', 'auto', 'turbo')"""
@@ -435,7 +582,9 @@ class SecurityGuard:
             ".env", "id_rsa", "id_ed25519", ".git-credentials", ".npmrc", ".pypirc",
         ]
         for sf in sensitive_files:
-            if sf in lower:
+            # 只比對「檔名本身」：前面是開頭、空白、路徑分隔、引號等。
+            # 否則 prod_db_settings.json、my.envoy 這類使用者自己的一般檔案也會被誤擋（真正的 settings.json 照擋）
+            if re.search(r"(?<![\w.\-])" + re.escape(sf) + r"(?![\w.\-])", lower):
                 return True, f"企圖讀取或存取系統機密檔案（{sf}）"
 
         for pat in self.CREDENTIAL_LEAK_PATTERNS:
@@ -517,10 +666,15 @@ class SecurityGuard:
             return ("CREDENTIAL_THEFT_BLOCKED", f"⚠️ 偵測到金鑰/憑證洩漏風險：{leak_reason}")
 
         # 0.5 檢查是否為電腦控制權搶奪、BitLocker 全盤加密或安全模式降級破壞
-        if hasattr(self, "anti_takeover"):
-            is_takeover, takeover_desc = self.anti_takeover.evaluate_command_for_takeover(combined_text)
-            if is_takeover:
-                return ("TRANSACTION", f"🚨 偵測到重大破壞性或電腦控制權接管指令（{takeover_desc}），強制 PIN 碼驗證才能考慮放行！")
+        if hasattr(self, "anti_takeover") and not isinstance(self.anti_takeover, _NullSecurityAddon):
+            try:
+                tk_res = self.anti_takeover.evaluate_command_for_takeover(combined_text)
+                if isinstance(tk_res, (tuple, list)) and len(tk_res) >= 2:
+                    is_takeover, takeover_desc = tk_res[0], tk_res[1]
+                    if is_takeover:
+                        return ("TRANSACTION", f"🚨 偵測到重大破壞性或電腦控制權接管指令（{takeover_desc}），強制 PIN 碼驗證才能考慮放行！")
+            except Exception:
+                pass
 
         # 1. 檢查是否涉及任何交易/下單/付款
         for pat in self.TRANSACTION_PATTERNS:
@@ -534,6 +688,16 @@ class SecurityGuard:
         if action_type in ("run_command", "shell", "delete_file"):
             if action_type == "delete_file":
                 return ("HIGH_RISK", f"準備刪除檔案或目錄：{target_desc}")
+            # 對外連線閘道：指令裡的 curl／Invoke-WebRequest 等也要過（任何執行模式都一樣）
+            try:
+                from core import egress_gateway as _eg
+                _d = _eg.check_command(detail.get("command") or target_desc)
+                if not _d.allowed:
+                    if _d.verdict == _eg.BLOCK:
+                        return ("CREDENTIAL_THEFT_BLOCKED", f"🛑 對外連線閘道：{_d.reason}")
+                    return ("HIGH_RISK", f"🛑 對外連線閘道：{_d.reason}：{target_desc}")
+            except Exception:
+                pass
             # 白名單 + 破壞性偵測分級（core/command_policy.py），依目前執行模式決定是否要你批准
             from core.command_policy import classify_command, needs_approval
             level, why = classify_command(detail.get("command") or target_desc)
@@ -583,6 +747,39 @@ class SecurityGuard:
         ticket_id = f"sec-{uuid.uuid4().hex[:8]}"
         requires_pin = risk_level == "TRANSACTION"
 
+        # 工具風險分級＋依前例自動核准：同一件事你最近已親自批准過多次，就不再打擾（極高風險／PIN 永遠要問）
+        tier, tier_why = "MEDIUM", ""
+        try:
+            from core import approval_policy as _ap
+            try:   # 治理等級＋單獨開關（嚴格等級一律不照前例放行）
+                from core import governance as _gov
+                _pol = _gov.policy(self.settings_manager.get_raw() or {})
+                _auto_on = bool(_pol["precedent_auto"])
+                if (action_payload or {}).get("custom_tool") and not _pol["custom_tool_precedent"]:
+                    _auto_on = False
+            except Exception:
+                _auto_on = False   # 讀不到設定就不自動放行（fail-closed）
+            ok_auto, auto_why, tier = _ap.auto_decision(
+                action_payload or {}, caller_risk=risk_level,
+                execution_mode=str(getattr(self, "execution_mode", "default") or "default"),
+                enabled=_auto_on, requires_pin=requires_pin)
+            tier_why = _ap.classify(action_payload or {}, risk_level)[1]
+            if ok_auto:
+                self.settings_manager.append_audit_log(
+                    "SECURITY_AUTO_APPROVED",
+                    {"title": title, "risk_tier": tier, "reason": auto_why,
+                     "signature": _ap.signature(action_payload or {})},
+                )
+                return True, f"已依前例自動核准：{auto_why}。"
+        except Exception:
+            _ap = None
+        details = dict(details or {})
+        details.setdefault("risk_tier", tier)
+        if _ap is not None:
+            details.setdefault("risk_tier_label", _ap.LEVEL_LABELS.get(tier, ""))
+        if tier_why:
+            details.setdefault("risk_tier_reason", tier_why)
+
         ticket = {
             "id": ticket_id,
             "risk_level": risk_level,
@@ -627,6 +824,11 @@ class SecurityGuard:
             return False, "審批等待逾時（超過 10 分鐘未回應），系統已自動攔截該操作。"
 
         self._approval_events.pop(ticket_id, None)
+        if _ap is not None and ticket["status"] in ("APPROVED", "REJECTED"):
+            try:  # 你親自做的決定記成前例
+                _ap.record_decision(action_payload or {}, ticket["status"] == "APPROVED", caller_risk=risk_level)
+            except Exception:
+                pass
         if ticket["status"] == "APPROVED":
             if ticket.get("remember") and on_remember is not None:
                 try:
@@ -784,16 +986,19 @@ class SecurityGuard:
         )
         return res
 
-    async def run_in_sandbox(self, command: str, timeout: float = 30.0, max_memory_mb: int = 512) -> Dict[str, Any]:
-        """於受限 Job Object 與無金鑰的脫敏環境中隔離執行指令"""
+    async def run_in_sandbox(self, command: str, timeout: float = 30.0, max_memory_mb: int = 512,
+                             allow_network: bool = False) -> Dict[str, Any]:
+        """於 AppContainer 隔離＋Job Object 限制＋無金鑰的脫敏環境中執行指令"""
         res = await self.sandbox_executor.execute_in_sandbox(
             command=command,
             timeout=timeout,
             max_memory_mb=max_memory_mb,
+            allow_network=allow_network,
         )
         self.settings_manager.append_audit_log(
             "SECURITY_SANDBOX_RUN",
-            {"command": command[:80], "ok": res.get("ok"), "exit_code": res.get("exit_code")},
+            {"command": command[:80], "ok": res.get("ok"), "exit_code": res.get("exit_code"),
+             "isolation": res.get("isolation"), "network": bool(allow_network)},
         )
         return res
 
