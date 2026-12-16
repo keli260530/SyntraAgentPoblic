@@ -1065,7 +1065,7 @@ class ModelSelectorPopup(QFrame):
         hdr.addStretch(1)
 
         self.lbl_count = QLabel("")
-        self.lbl_count.setStyleSheet("color: #64748b; font-size: 11px; background: transparent; border: none;")
+        self.lbl_count.setStyleSheet("color: #94a3b8; font-size: 11px; background: transparent; border: none;")
         hdr.addWidget(self.lbl_count)
         root.addLayout(hdr)
 
@@ -1176,7 +1176,7 @@ class ModelSelectorPopup(QFrame):
         # 空搜尋結果友善提示
         self.lbl_empty = QLabel("找不到符合條件的模型\n可嘗試縮短關鍵字、切換上方篩選標籤，或按 Esc 重置搜尋", self.list_stack)
         self.lbl_empty.setAlignment(Qt.AlignCenter)
-        self.lbl_empty.setStyleSheet("color: #64748b; font-size: 12px; background: transparent; border: none;")
+        self.lbl_empty.setStyleSheet("color: #94a3b8; font-size: 12px; background: transparent; border: none;")
         self.list_stack.addWidget(self.lbl_empty)
         root.addWidget(self.list_stack, 1)
 
@@ -1194,7 +1194,7 @@ class ModelSelectorPopup(QFrame):
         hint_top.addWidget(self.lbl_hint_title, 1)
 
         self.lbl_key_guide = QLabel("↑↓ 預覽 · Enter 套用", self.hint_card)
-        self.lbl_key_guide.setStyleSheet("color: #64748b; font-size: 10px; background: transparent; border: none;")
+        self.lbl_key_guide.setStyleSheet("color: #94a3b8; font-size: 10px; background: transparent; border: none;")
         hint_top.addWidget(self.lbl_key_guide)
         hint_lay.addLayout(hint_top)
 
@@ -1406,10 +1406,23 @@ class ModelSelectorPopup(QFrame):
         if 0 <= row < len(self._filtered_results):
             self._update_hint_for_entry(self._filtered_results[row].entry)
 
+    @staticmethod
+    def _elide_hint_title(fm: QFontMetrics, title: str, max_w: int) -> str:
+        """「● 服務商 · 模型」放不下時先縮服務商名稱，模型名稱保持完整（使用者靠它分辨選了哪個模型）；
+        字型較寬、縮放較大或服務商名稱很長時都一樣。連模型名稱本身都放不下才從中間省略。"""
+        if fm.horizontalAdvance(title) <= max_w:
+            return title
+        head, sep, tail = title.rpartition(" · ")
+        if sep:
+            room = max_w - fm.horizontalAdvance(sep + tail)
+            if room >= fm.horizontalAdvance("●…"):
+                return fm.elidedText(head, Qt.ElideRight, room) + sep + tail
+        return fm.elidedText(title, Qt.ElideMiddle, max_w)
+
     def _update_hint_for_entry(self, entry: ModelOptionEntry) -> None:
         fm = QFontMetrics(self.lbl_hint_title.font())
         max_title_w = max(200, self.POPUP_WIDTH - 140)
-        self.lbl_hint_title.setText(fm.elidedText(entry.hint_title, Qt.ElideMiddle, max_title_w))
+        self.lbl_hint_title.setText(self._elide_hint_title(fm, entry.hint_title, max_title_w))
         self.lbl_hint_body.setText(entry.hint_body)
         self._apply_hint_card_style(has_warning=bool(entry.warning_text))
 

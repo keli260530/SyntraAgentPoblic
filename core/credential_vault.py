@@ -2,7 +2,8 @@
 """
 core/credential_vault.py
 ========================
-加密帳密庫：專門存放敏感的帳號密碼、信用卡、API 金鑰、身分資料。
+「個人資訊」（加密）：存放個人基本資料、信用卡、帳號密碼、證件號碼。
+（模型用的 API 金鑰不在這裡，統一在「設定 → API」管理，不重複。）
 
 - 位置：使用者資料夾（預設「文件\\Syntra\\vault\\credentials.svault」），不在程式資料夾，重裝／更新不會動到。
 - 加密：Windows DPAPI（只有同一台電腦、同一個 Windows 帳號解得開）。沒有 DPAPI 時拒絕存檔，絕不退回明文。
@@ -37,17 +38,43 @@ KINDS: Dict[str, Dict[str, Any]] = {
     "card": {"label": "💳 信用卡", "fields": [
         ("holder", "持卡人姓名", False), ("number", "卡號", True), ("expiry", "有效期限 (MM/YY)", True),
         ("cvc", "安全碼", True)]},
-    "api_key": {"label": "🧩 API 金鑰／權杖", "fields": [
+    # 日常填表用的基本個資：AI 經你同意可以「讀取」來填表、寫信、訂位、填收件資料（見 credential_tools.get_profile_info）
+    "profile": {"label": "👤 個人基本資料", "fields": [
+        ("full_name", "姓名", False), ("english_name", "英文姓名", False), ("nickname", "暱稱／稱呼", False),
+        ("mobile", "手機", False), ("phone", "市話", False), ("email", "電子郵件", False),
+        ("postal_code", "郵遞區號", False), ("address", "地址", False), ("english_address", "英文地址", False),
+        ("company", "公司名稱", False), ("job_title", "職稱", False), ("tax_id", "統一編號（公司發票用）", False),
+        ("einvoice_carrier", "電子發票手機條碼", False), ("birthday", "生日", False), ("gender", "性別", False)]},
+    # 只放證件號碼；姓名、電話、Email、地址、生日在「個人基本資料」，不重複
+    "identity": {"label": "🪪 證件號碼", "fields": [
+        ("id_number", "身分證字號", True), ("resident_permit", "居留證號", True),
+        ("passport_number", "護照號碼", True), ("driver_license", "駕照號碼", True),
+        ("health_card", "健保卡號", True)]},
+    # 舊版的「API 金鑰」類型：和「設定 → API」重複，已不提供新增；舊資料仍可查看、編輯、刪除
+    "api_key": {"label": "🧩 API 金鑰（舊版，請改到設定 → API）", "fields": [
         ("service", "服務名稱", False), ("key", "金鑰", True)]},
-    "identity": {"label": "🪪 身分資料", "fields": [
-        ("full_name", "姓名", False), ("id_number", "身分證字號", True), ("birthday", "生日", True),
-        ("phone", "電話", True), ("email", "電子郵件", False), ("address", "地址", True)]},
     "note": {"label": "📝 安全筆記", "fields": [("content", "內容", True)]},
 }
+# 不再提供新增的舊類型（舊資料照樣讀得到）
+LEGACY_KINDS = {"api_key"}
+# 舊版欄位：已搬到其他類型、不再顯示空白欄位，但舊資料的值保留可看可改
+LEGACY_FIELDS: Dict[str, List[tuple]] = {
+    "identity": [("full_name", "姓名（舊欄位，建議改存到個人基本資料）", False),
+                 ("birthday", "生日（舊欄位）", True), ("phone", "電話（舊欄位）", True),
+                 ("email", "電子郵件（舊欄位）", False), ("address", "地址（舊欄位）", True)],
+}
+
+
+def creatable_kinds() -> List[str]:
+    return [k for k in KINDS if k not in LEGACY_KINDS]
+
+
 # 各類型 AI 權限上限（信用卡最高只到「每次詢問」）
 MAX_POLICY = {"card": "ask"}
 # 新增時的預設權限：保守起見，信用卡與身分資料預設禁止，其他預設每次詢問
-DEFAULT_POLICY = {"card": "deny", "identity": "deny"}
+DEFAULT_POLICY = {"card": "deny", "identity": "deny", "profile": "ask"}
+# AI 可以「讀取內容」的類型（其他類型 AI 只能叫程式代填、看不到值）
+READABLE_KINDS = {"profile"}
 # 每次使用都要 PIN 的類型
 PIN_REQUIRED_KINDS = {"card"}
 
@@ -74,7 +101,12 @@ def allowed_policies(kind: str) -> List[str]:
 
 
 def field_defs(kind: str) -> List[tuple]:
-    return list((KINDS.get(kind) or KINDS["note"])["fields"])
+    """目前欄位＋舊版欄位（舊資料的值不會因為改版而消失）。"""
+    return list((KINDS.get(kind) or KINDS["note"])["fields"]) + list(LEGACY_FIELDS.get(kind, []))
+
+
+def is_legacy_field(kind: str, field: str) -> bool:
+    return any(k == field for k, _l, _s in LEGACY_FIELDS.get(kind, []))
 
 
 def field_label(kind: str, field: str) -> str:
@@ -134,7 +166,7 @@ class CredentialVault:
                 raise VaultError(str(e)) from e
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
-                raise VaultError("帳密庫格式不正確")
+                raise VaultError("個人資訊檔案格式不正確")
             return data
 
     def _save(self, data: Dict[str, Any]) -> None:
@@ -158,8 +190,8 @@ class CredentialVault:
 
     def add_entry(self, kind: str, label: str, fields: Dict[str, str], ai_policy: Optional[str] = None,
                   allowed_targets: Any = None) -> str:
-        if kind not in KINDS:
-            raise VaultError(f"不支援的類型：{kind}")
+        if kind not in KINDS or kind in LEGACY_KINDS:
+            raise VaultError(f"不支援的類型：{kind}" + ("（模型 API 金鑰請到「設定 → API」設定）" if kind == "api_key" else ""))
         label = str(label or "").strip()
         if not label:
             raise VaultError("請輸入名稱")

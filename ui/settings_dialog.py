@@ -8,7 +8,7 @@ Syntra 星樞 · 系統設定與偏好中心 (Settings Dialog)
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QIcon
 from PyQt5.QtWidgets import (
     QSpinBox,
@@ -81,6 +81,16 @@ class SettingsDialog(QDialog):
     sig_settings_saved = pyqtSignal(dict)
     sig_language_changed = pyqtSignal(str)
     sig_dlc_changed = pyqtSignal()
+
+    def _quit_after_wipe(self):
+        """「刪除我的所有資料」確認後：關掉設定，交給主視窗正常結束；結束後才會刪除。"""
+        self.reject()
+        main = self.parent()
+        if main is not None and hasattr(main, "_safe_quit"):
+            QTimer.singleShot(0, main._safe_quit)
+        else:
+            from PyQt5.QtWidgets import QApplication as _QApp
+            _QApp.quit()
 
     def __init__(
         self,
@@ -180,7 +190,7 @@ class SettingsDialog(QDialog):
             QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
                 border-color: #60a5fa;
             }
-            QSpinBox:disabled { color: #64748b; }
+            QSpinBox:disabled { color: #94a3b8; }
             QComboBox QAbstractItemView {
                 background-color: #161922;
                 color: #f1f5f9;
@@ -292,13 +302,24 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._wrap_scroll(self._create_dnd_tab()), t("settings_tab_dnd"))
         self.tabs.addTab(self._create_google_habit_tab(), "🌐 Google & 習慣同步")
         self.tabs.addTab(self._create_apps_tab(), "📱 應用程式")
+        try:   # 每種檔案／網址交給誰處理：Windows 預設、指定程式或使用者的技能
+            from ui.default_apps_panel import DefaultAppsPanel
+            self.tabs.addTab(self._wrap_scroll(DefaultAppsPanel(self)), "🗂 預設程式")
+        except Exception as _da_err:
+            self.tabs.addTab(QLabel(f"預設程式設定無法載入：{_da_err}"), "🗂 預設程式")
         try:
             from ui.credential_vault_panel import CredentialVaultPanel
-            self.tabs.addTab(self._wrap_scroll(CredentialVaultPanel(self)), "🔑 帳密庫")
-        except Exception as _vault_err:  # 帳密庫壞掉不能讓整個設定頁打不開
-            self.tabs.addTab(QLabel(f"帳密庫無法載入：{_vault_err}"), "🔑 帳密庫")
+            self.tabs.addTab(self._wrap_scroll(CredentialVaultPanel(self)), "🔐 個人資訊")
+        except Exception as _vault_err:  # 個人資訊壞掉不能讓整個設定頁打不開
+            self.tabs.addTab(QLabel(f"個人資訊無法載入：{_vault_err}"), "🔐 個人資訊")
         self.tabs.addTab(self._create_permissions_tab(), "🔐 權限與功能")
         self.tabs.addTab(self._create_addons_tab(), "🧩 選配模組 (DLC)")
+        try:
+            from ui.about_legal_dialog import AboutLegalDialog
+            self.tabs.addTab(self._wrap_scroll(AboutLegalDialog(self, on_wipe_confirmed=self._quit_after_wipe,
+                                                                embedded=True)), "ℹ️ 關於與法律（隱私／條款／刪除資料）")
+        except Exception as _about_err:
+            self.tabs.addTab(QLabel(f"關於頁面無法載入：{_about_err}"), "ℹ️ 關於與法律（隱私／條款／刪除資料）")
         # 分頁太多、一排放不下 → 不顯示分頁列，改用標題列右邊的下拉選單切換
         self.tabs.tabBar().hide()
         self.combo_section = QComboBox()
@@ -435,8 +456,45 @@ class SettingsDialog(QDialog):
         sb_layout.addWidget(lbl_sb_hint)
         layout.addWidget(self.grp_short_budget)
 
+        # 解除安裝 Syntra：只開啟圖形化解除安裝程式，由它再確認一次並問要不要保留個人資料
+        self.grp_uninstall = QGroupBox("🗑️ 解除安裝")
+        un_layout = QVBoxLayout(self.grp_uninstall)
+        lbl_un = QLabel("從這台電腦移除 Syntra（程式、捷徑、開機自動啟動）。「文件\\Syntra」裡的個人資料預設保留，"
+                        "解除安裝程式會問你要不要一起刪。")
+        lbl_un.setWordWrap(True)
+        lbl_un.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        un_layout.addWidget(lbl_un)
+        un_row = QHBoxLayout()
+        self.btn_uninstall_syntra = QPushButton("🗑️ 解除安裝 Syntra")
+        self.btn_uninstall_syntra.setToolTip("開啟 Syntra 的解除安裝程式（會先請你確認）")
+        self.btn_uninstall_syntra.setStyleSheet("background-color: #b91c1c; color: white; font-weight: bold; padding: 6px 14px;")
+        self.btn_uninstall_syntra.clicked.connect(self._on_uninstall_syntra)
+        un_row.addWidget(self.btn_uninstall_syntra)
+        un_row.addStretch()
+        un_layout.addLayout(un_row)
+        layout.addWidget(self.grp_uninstall)
+
         layout.addStretch()
         return widget
+
+    def _on_uninstall_syntra(self):
+        from core import uninstall_launcher as ul
+        info = ul.find_uninstaller()
+        if info["kind"] == "none":
+            QMessageBox.warning(self, "解除安裝 Syntra", ul.launch(info)["message"])
+            return
+        text = ul.confirm_text(info, ul.protection_lock_on(self.settings_manager))
+        box = QMessageBox(QMessageBox.Warning, "解除安裝 Syntra", text, QMessageBox.Yes | QMessageBox.Cancel, self)
+        box.button(QMessageBox.Yes).setText("開啟解除安裝程式")
+        box.button(QMessageBox.Cancel).setText("取消")
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec_() != QMessageBox.Yes:
+            return
+        res = ul.launch(info)
+        if res["ok"]:
+            QMessageBox.information(self, "解除安裝 Syntra", res["message"])
+        else:
+            QMessageBox.warning(self, "解除安裝 Syntra", res["message"])
 
     def _on_dialog_font_step(self, step: int):
         new_pt = next_word_size(current_app_pt(), step)
@@ -498,8 +556,12 @@ class SettingsDialog(QDialog):
 
         self.lbl_dc_channel = QLabel(t("discord_channel_label"))
         self.input_dc_channel = QLineEdit()
-        self.input_dc_channel.setPlaceholderText("例如: 123456789012345678")
+        self.input_dc_channel.setPlaceholderText("例如: 123456789012345678（可留空：直接私訊 Bot 對話，通知也改用私訊）")
         form.addRow(self.lbl_dc_channel, self.input_dc_channel)
+
+        self.input_dc_users = QLineEdit()
+        self.input_dc_users.setPlaceholderText("你的 Discord 使用者 ID，多個用逗號分隔（空白＝沒有人能下指令；先傳訊息給機器人，它會回你的 ID）")
+        form.addRow(QLabel("允許下指令的使用者 ID"), self.input_dc_users)
 
         self.lbl_dc_webhook = QLabel(t("discord_webhook_label"))
         self.input_dc_webhook = QLineEdit()
@@ -523,6 +585,51 @@ class SettingsDialog(QDialog):
         self.chk_tg_security = QCheckBox("高風險操作的批准卡也推到 Telegram")
         tg_form.addRow(self.chk_tg_security)
         layout.addWidget(grp_tg)
+
+        # LINE 雙向遠端（Webhook＋自動 Cloudflare 通道）
+        grp_line = QGroupBox("💬 LINE 雙向遠端")
+        ln_form = QFormLayout(grp_line)
+        ln_guide = QLabel(
+            "① 到 <a href='https://developers.line.biz/console/'>LINE Developers</a> 建立 Messaging API 頻道"
+            "（會一起建好 LINE 官方帳號）。<br>"
+            "② 複製 Basic settings 的 <b>Channel secret</b>，和 Messaging API 分頁最下面發行的 "
+            "<b>Channel access token</b>，貼到下面。<br>"
+            "③ 在 Messaging API 分頁打開 <b>Use webhook</b>；到 LINE Official Account Manager 把「自動回應訊息」關掉。<br>"
+            "④ LINE 需要公開網址才連得到這台電腦：裝好免費的 Cloudflare Tunnel，Syntra 會自動開通道、自動設好網址"
+            "（在 PowerShell 執行 <code>winget install --id Cloudflare.cloudflared</code>）。<br>"
+            "⑤ 用手機加官方帳號好友、傳一句話，它會回你的使用者 ID，貼到「允許的使用者 ID」再儲存。<br>"
+            "說明：回覆你的訊息免費；主動推播（提醒、做太久才回的結果）會用到每月免費則數。LINE 不能傳一般檔案。")
+        ln_guide.setWordWrap(True)
+        ln_guide.setOpenExternalLinks(True)
+        ln_form.addRow(ln_guide)
+        self.chk_line_enabled = QCheckBox("啟用 LINE（私訊官方帳號跟 Syntra 對話、交代任務、收提醒與批准卡）")
+        ln_form.addRow(self.chk_line_enabled)
+        self.input_line_secret = QLineEdit()
+        self.input_line_secret.setEchoMode(QLineEdit.Password)
+        self.input_line_secret.setPlaceholderText("Basic settings → Channel secret")
+        ln_form.addRow(QLabel("Channel secret"), self.input_line_secret)
+        self.input_line_token = QLineEdit()
+        self.input_line_token.setEchoMode(QLineEdit.Password)
+        self.input_line_token.setPlaceholderText("Messaging API → Channel access token（長期）")
+        ln_form.addRow(QLabel("Channel access token"), self.input_line_token)
+        self.input_line_users = QLineEdit()
+        self.input_line_users.setPlaceholderText("你的 LINE 使用者 ID（U 開頭），多個用逗號分隔（空白＝沒有人能下指令）")
+        ln_form.addRow(QLabel("允許的使用者 ID"), self.input_line_users)
+        self.chk_line_tunnel = QCheckBox("自動開 Cloudflare 臨時通道並設定 Webhook 網址（建議）")
+        ln_form.addRow(self.chk_line_tunnel)
+        self.input_line_url = QLineEdit()
+        self.input_line_url.setPlaceholderText("選填：自己的固定公開網址，例如 https://syntra.example.com（填了就不開臨時通道）")
+        ln_form.addRow(QLabel("自訂公開網址"), self.input_line_url)
+        self.spin_line_port = QSpinBox()
+        self.spin_line_port.setRange(1024, 65535)
+        self.spin_line_port.setValue(8766)
+        ln_form.addRow(QLabel("本機連接埠"), self.spin_line_port)
+        self.chk_line_security = QCheckBox("高風險操作的批准卡也推到 LINE")
+        ln_form.addRow(self.chk_line_security)
+        self.lbl_line_status = QLabel("")
+        self.lbl_line_status.setWordWrap(True)
+        ln_form.addRow(QLabel("狀態"), self.lbl_line_status)
+        layout.addWidget(grp_line)
 
         # 通用 Webhook（HMAC 簽章）
         grp_wh = QGroupBox("🔗 通用 Webhook（讓其他系統觸發任務）")
@@ -619,6 +726,22 @@ class SettingsDialog(QDialog):
 
         self.chk_dnd_homework = QCheckBox(t("dnd_protect_focus"))
         dnd_layout.addWidget(self.chk_dnd_homework)
+
+        # 使用者正在用電腦、AI 又需要用到畫面時怎麼做（core/screen_yield）
+        from core.screen_yield import LABELS as _SY_LABELS, MODES as _SY_MODES
+        sy_row = QHBoxLayout()
+        sy_row.addWidget(QLabel("我在用電腦時，AI 需要用到畫面："))
+        self.combo_screen_yield = QComboBox()
+        for _m in _SY_MODES:
+            self.combo_screen_yield.addItem(_SY_LABELS[_m], _m)
+        self.combo_screen_yield.setToolTip(
+            "改在背景桌面做：在看不見的桌面操作，不動您的滑鼠和畫面（市集版程式、瀏覽器、您已開著的程式除外）。\n"
+            "等我離開：等您一段時間沒碰鍵盤滑鼠再做。\n"
+            "現在直接做：您暫時讓出電腦；途中您一碰鍵盤滑鼠，AI 仍會立刻停下。")
+        sy_row.addWidget(self.combo_screen_yield, 1)
+        dnd_layout.addLayout(sy_row)
+        self.chk_takeover_glow = QCheckBox("AI 使用畫面時，螢幕四邊亮起彩虹邊框提示（您一碰滑鼠鍵盤就熄滅）")
+        dnd_layout.addWidget(self.chk_takeover_glow)
 
         layout.addWidget(self.grp_dnd)
         layout.addStretch()
@@ -1161,7 +1284,7 @@ class SettingsDialog(QDialog):
             badge_color = "#4ade80" if is_en else "#94a3b8"
             lbl_title = QLabel(
                 f"<span style='font-size:13.5px;font-weight:700;color:#f1f5f9'>{mod.get('name')}</span> "
-                f"<span style='font-size:11.5px;color:#64748b'>v{mod.get('version', '1.0.0')} [{mod.get('category', 'addon')}]</span> "
+                f"<span style='font-size:11.5px;color:#94a3b8'>v{mod.get('version', '1.0.0')} [{mod.get('category', 'addon')}]</span> "
                 f"<span style='font-size:12px;font-weight:700;color:{badge_color}'>— {badge}</span>"
             )
             top_row.addWidget(lbl_title, stretch=1)
@@ -1211,7 +1334,7 @@ class SettingsDialog(QDialog):
 
         if not is_enabled:
             msg = locked_hint or f"⚪ 模組目前未啟用（啟用後即可展開並獨立控制旗下 {len(subfeatures)} 項子功能）"
-            lbl_locked = QLabel(f"<span style='color:#64748b; font-size:11.5px;'>{msg}</span>")
+            lbl_locked = QLabel(f"<span style='color:#94a3b8; font-size:11.5px;'>{msg}</span>")
             lbl_locked.setTextFormat(Qt.RichText)
             lbl_locked.setWordWrap(True)
             parent_layout.addWidget(lbl_locked)
@@ -1413,6 +1536,15 @@ class SettingsDialog(QDialog):
 
                 # 2) 解壓安全檔案到專案目錄
                 if any(n.startswith("dlc/") or n.startswith("core/") for n in names):
+                    # 會寫進程式資料夾的官方包：一定要附有效授權（上面已驗章），而且只能放 dlc/ 底下的檔案，
+                    # 加上官方包固定附帶的 core/self_defense_immortal.py；其他 core/*.py 一律拒絕，不能用 zip 蓋掉程式本體
+                    if not lic_msg:
+                        return False, "這個壓縮包沒有附官方授權（license.json），為了安全不安裝。"
+                    allowed_core = {"core/self_defense_immortal.py"}
+                    bad = [n for n in names if n != "license.json" and not n.endswith("/")
+                           and not n.startswith("dlc/") and n not in allowed_core]
+                    if bad:
+                        return False, f"壓縮包含有不允許覆蓋的檔案：{bad[0]}"
                     for info in zf.infolist():
                         if info.is_dir() or info.filename == "license.json":
                             continue
@@ -1440,7 +1572,6 @@ class SettingsDialog(QDialog):
 
     def _on_online_redeem_dlc(self):
         import json
-        import platform
         import urllib.error
         import urllib.request
         from PyQt5.QtWidgets import QInputDialog
@@ -1454,10 +1585,14 @@ class SettingsDialog(QDialog):
         if not ok or not code.strip():
             return
 
+        try:
+            from core.install_id import get_install_id as _anon_install_id
+        except Exception:
+            _anon_install_id = lambda: "syntra-desktop"  # noqa: E731
         endpoint = "https://syntraagent.onrender.com/api/redeem"
         payload = json.dumps({
             "code": code.strip(),
-            "redeemed_to": platform.node() or "syntra-desktop",
+            "redeemed_to": _anon_install_id(),  # 匿名代號，不送電腦名稱
         }).encode("utf-8")
         req = urllib.request.Request(
             endpoint,
@@ -1597,6 +1732,13 @@ class SettingsDialog(QDialog):
                 lic_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             except Exception:
                 pass
+        # 授權也存在設定檔的 dlc_licenses（讀取時還優先用這份），只刪檔案的話移除後授權仍然有效
+        try:
+            cur = dict(self.settings_manager.get_all(mask_secrets=False).get("dlc_licenses") or {})
+            if cur.pop("syntra.dlc.security_shield", None) is not None:
+                self.settings_manager.update_settings({"dlc_licenses": cur})
+        except Exception:
+            pass
         self._refresh_addons_ui()
         self.sig_dlc_changed.emit()
         QMessageBox.information(self, "已移除", "🗑️ 已刪除本機 Security Shield DLC。")
@@ -2101,6 +2243,8 @@ class SettingsDialog(QDialog):
         self.chk_discord_enabled.setChecked(bool(disc.get("enabled", False)))
         self.input_dc_channel.setText(str(disc.get("channel_id", "")))
         self.input_dc_webhook.setText(str(disc.get("webhook_url", "")))
+        _users = disc.get("allowed_user_ids") or []
+        self.input_dc_users.setText(_users if isinstance(_users, str) else ", ".join(str(x) for x in _users))
         if disc.get("bot_token_masked"):
             self.input_dc_token.setPlaceholderText(f"已儲存 ({disc.get('bot_token_masked')})")
 
@@ -2111,6 +2255,24 @@ class SettingsDialog(QDialog):
         self.chk_tg_security.setChecked(bool(tg.get("notify_on_security", True)))
         if tg.get("has_bot_token"):
             self.input_tg_token.setPlaceholderText("已儲存（要換才重新貼上）")
+        ln = data.get("line") or {}
+        self.chk_line_enabled.setChecked(bool(ln.get("enabled", False)))
+        self.input_line_users.setText(", ".join(str(x) for x in ln.get("allowed_user_ids") or []))
+        self.chk_line_tunnel.setChecked(bool(ln.get("auto_tunnel", True)))
+        self.input_line_url.setText(str(ln.get("public_url") or ""))
+        self.spin_line_port.setValue(int(ln.get("port") or 8766))
+        self.chk_line_security.setChecked(bool(ln.get("notify_on_security", True)))
+        if ln.get("has_channel_secret"):
+            self.input_line_secret.setPlaceholderText("已儲存（要換才重新貼上）")
+        if ln.get("has_access_token"):
+            self.input_line_token.setPlaceholderText("已儲存（要換才重新貼上）")
+        try:
+            from core import remote_channels as _rc
+            _lb = _rc._BRIDGES.get("line")
+            st = getattr(_lb, "status", None) or {}
+            self.lbl_line_status.setText(str(st.get("detail") or "尚未啟用"))
+        except Exception:
+            pass
         wh = data.get("webhook") or {}
         self.chk_wh_enabled.setChecked(bool(wh.get("enabled", False)))
         self.input_wh_host.setText(str(wh.get("host") or "127.0.0.1"))
@@ -2128,6 +2290,9 @@ class SettingsDialog(QDialog):
         self.chk_dnd_game.setChecked(bool(dnd.get("auto_detect_game", True)))
         self.chk_dnd_video.setChecked(bool(dnd.get("auto_detect_video", True)))
         self.chk_dnd_homework.setChecked(bool(dnd.get("protect_homework_focus", True)))
+        _sy_idx = self.combo_screen_yield.findData(str(data.get("screen_yield_mode") or "ask"))
+        self.combo_screen_yield.setCurrentIndex(max(_sy_idx, 0))
+        self.chk_takeover_glow.setChecked(bool(data.get("screen_takeover_glow", True)))
 
         self._refresh_api_summary()
         self._refresh_google_and_habits_ui()
@@ -2250,6 +2415,7 @@ class SettingsDialog(QDialog):
                 "enabled": self.chk_discord_enabled.isChecked(),
                 "channel_id": self.input_dc_channel.text().strip(),
                 "webhook_url": self.input_dc_webhook.text().strip(),
+                "allowed_user_ids": self.input_dc_users.text().strip(),
             },
             "security": {
                 "redact_sensitive_windows": self.chk_redact_windows.isChecked(),
@@ -2266,6 +2432,16 @@ class SettingsDialog(QDialog):
                 "bot_token": self.input_tg_token.text().strip(),
                 "allowed_chat_ids": self.input_tg_chats.text(),
                 "notify_on_security": self.chk_tg_security.isChecked(),
+            },
+            "line": {
+                "enabled": self.chk_line_enabled.isChecked(),
+                "channel_secret": self.input_line_secret.text().strip(),
+                "access_token": self.input_line_token.text().strip(),
+                "allowed_user_ids": self.input_line_users.text(),
+                "auto_tunnel": self.chk_line_tunnel.isChecked(),
+                "public_url": self.input_line_url.text().strip(),
+                "port": int(self.spin_line_port.value()),
+                "notify_on_security": self.chk_line_security.isChecked(),
             },
             "webhook": {
                 "enabled": self.chk_wh_enabled.isChecked(),
@@ -2297,6 +2473,13 @@ class SettingsDialog(QDialog):
         import copy as _copy
         before_raw = _copy.deepcopy(self.settings_manager.get_raw())
         self.settings_manager.update_settings(payload)
+        try:
+            from core.screen_yield import screen_yield as _sy
+            _sy.bind(self.settings_manager)
+            _sy.set_policy(self.combo_screen_yield.currentData() or "ask")
+            self.settings_manager.set("screen_takeover_glow", bool(self.chk_takeover_glow.isChecked()))
+        except Exception:
+            pass
         self._note_newly_allowed_apps(before_raw)
 
         # 設定開機自啟

@@ -337,7 +337,9 @@ def _task_words(user_message: str, app: str, data_dir: Optional[Path] = None) ->
     for n in sorted({n for n in names if n}, key=len, reverse=True):
         t = re.sub(re.escape(n), " ", t, flags=re.IGNORECASE)
     t = re.sub(r"請|幫我|幫忙|麻煩|一下|打開|開啟|然後|並且|並|在.{0,2}裡|不儲存|不存檔|不要存檔", " ", t)
-    return " ".join(t.split())[:60] or (user_message or "")[:60]
+    # 搜尋引擎要短關鍵字：整段需求（含成績、路徑等資料）會變成搜尋框裡的一長串、也搜不到東西
+    from .app_research import short_task
+    return short_task(" ".join(t.split())) or (user_message or "")[:30]
 
 
 def mark_studied(app: str, user_message: str, data_dir: Optional[Path] = None) -> int:

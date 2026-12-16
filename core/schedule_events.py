@@ -470,8 +470,9 @@ class EventTriggerEngine:
         if "_NotificationWatch" in kinds and now - self._last_notif >= self.notification_seconds:
             self._last_notif = now
             if self._notif_max_id is None:
-                self._notif_max_id, _ = read_new_notifications(10 ** 12)   # 只取目前最大 Id 當起點
-                self._notif_max_id = self._notif_max_id or 0
+                base, _ = read_new_notifications(10 ** 12)   # 只取目前最大 Id 當起點
+                # 讀不到資料庫時函式會原樣回傳 10**12：不能拿來當起點（之後的通知 Id 都比它小、全部漏掉），下次再試
+                self._notif_max_id = None if base >= 10 ** 12 else base
             else:
                 self._notif_max_id, notes = read_new_notifications(self._notif_max_id)
 
@@ -497,12 +498,20 @@ class EventTriggerEngine:
                     evs = []
             except Exception:
                 evs = []
-            if not evs:
+            held = getattr(self, "_held", None)
+            if held is None:
+                held = self._held = {}
+            if not evs and not held.get(sid):
                 continue
             task = by_id.get(sid) or {}
             cooldown = float((task.get("event") or {}).get("cooldown_seconds") or 60)
             if now - self._last_fire.get(sid, 0) < cooldown:
+                # 冷卻中：觀察器已經把這些事件「用掉」了（快照已更新），丟掉就永遠不會再出現；先存著，冷卻過了一起送
+                if evs:
+                    held[sid] = (held.get(sid) or []) + list(evs)
+                    held[sid] = held[sid][-40:]
                 continue
+            evs = (held.pop(sid, None) or []) + list(evs)
             self._last_fire[sid] = now
             payload = {"type": (task.get("event") or {}).get("type"), "at": now, "items": evs[:20]}
             if self.manager.fire_event(sid, payload):

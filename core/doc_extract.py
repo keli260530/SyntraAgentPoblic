@@ -176,7 +176,8 @@ def xlsx_sheets(path: Path, max_rows: int = 2000, max_cols: int = 60) -> Dict[st
                     else:
                         val = (v.text or "") if v is not None else ""
                         if val and re.fullmatch(r"-?\d+\.\d{6,}", val):
-                            val = f"{float(val):.6g}"
+                            # 只去掉浮點誤差（0.30000000000000004），不能用 .6g：大數會變成 1.23457e+06、精度也會掉
+                            val = f"{round(float(val), 10):.10f}".rstrip("0").rstrip(".")
                     if val != "":
                         cells[idx] = val
                 if cells:

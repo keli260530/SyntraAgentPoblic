@@ -1102,9 +1102,10 @@ USER_GUIDE_SECTIONS: List[Tuple[str, str, str]] = [
         """
         <h2 style='color:#38bdf8; margin-top:0;'>🧠 3. 模型選擇、智慧自動路由與本機 Ollama</h2>
         <ul>
+          <li><b>🌐 9 大雲端 API + DeepSeek + 地端 Ollama</b>：支援 Google Gemini、OpenRouter、OpenAI、Anthropic Claude、Groq、Cerebras、NVIDIA AI、Cohere、Mistral AI 與本機 Ollama。完整申請與防爆帳步驟請見官網：<a href='https://syntraagent.keli260530.workers.dev/guide#api-providers' style='color:#38bdf8;'>API 連接教學</a> ｜ <a href='https://syntraagent.keli260530.workers.dev/hardware' style='color:#38bdf8;'>硬體與地端模型推薦</a>。</li>
           <li><b>🔒 嚴格鎖定指定模型</b>：當您在輸入框下方模型選單手動指定特定模型（例如某個 Gemini 模型或本機 Ollama 模型）時，系統會<b>嚴格鎖定只使用您指定的模型</b>，絕不偷偷切換至其他模型。</li>
           <li><b>🚀 本機 Ollama 自動喚醒</b>：當您選擇本機 Ollama 自動掃描到的模型而本機尚未開啟 Ollama 時，系統會自動在背景啟動 <code>ollama serve</code>。</li>
-          <li><b>🤖 智慧自動路由 (Auto Router)</b>：若選擇「🤖 智慧自動路由」，系統會依任務複雜度（L1 輕量問答 ～ L4 深度架構研發、視覺圖片、桌控工具）自動匹配最佳模型，並在單一端點滿載時自動切換備援。</li>
+          <li><b>🤖 智慧自動路由與彈性冷卻 (Auto Router)</b>：若選擇「🤖 智慧自動路由」，系統會依任務複雜度（L1 輕量問答 ～ L4 深度架構研發、視覺圖片、桌控工具）自動匹配最佳模型；當某組金鑰觸發限流 (HTTP 429) 時，會自動將該端點冷卻並無縫切至其他備援金鑰。</li>
           <li><b>💡 白話錯誤診斷</b>：若遇到 API 額度用盡 (HTTP 429)、舊模型停用 (HTTP 404)、金鑰錯誤 (HTTP 401/403) 或本機未安裝模型，系統會同時給出<b>白話原因說明、具體解決步驟</b>與原始錯誤訊息。</li>
         </ul>
         """
@@ -1125,20 +1126,21 @@ USER_GUIDE_SECTIONS: List[Tuple[str, str, str]] = [
     ),
     (
         "security_center",
-        "🛡️ 5. CDR 防毒、網路白名單、勒索與防篡改",
+        "🛡️ 5. 基礎安全護欄與官方資安防護 DLC",
         """
-        <h2 style='color:#38bdf8; margin-top:0;'>🛡️ 5. CDR 防毒沙箱、網路白名單、勒索防護與機密文件防篡改</h2>
+        <h2 style='color:#38bdf8; margin-top:0;'>🛡️ 5. 基礎安全護欄與官方資安防護 DLC（按需動態載入）</h2>
+        <p style='color:#94a3b8;'><b>主程式預設保持輕量：</b>內建本機沙箱執行、遊戲／看片自動暫停（ContextGuard）、敏感視窗遮罩，以及聊天發訊／結帳付款強制確認。以下進階防毒、網路封鎖、BYOVD 與記憶體哨兵皆屬於<b>選配官方安全防護 DLC</b>，僅於安裝並啟用 DLC 時才會動態載入，未啟用零負擔。</p>
         <ul>
-          <li><b>🧼 檔案清洗 (CDR) 與掃毒</b>：去除 PDF/Office/圖片中潛藏的巨集與腳本威脅，並結合本地啟發式與 Windows Defender 深度掃描。</li>
-          <li><b>🌐 網路防護與動態白名單</b>：
+          <li><b>🧼 檔案清洗 (CDR) 與掃毒 (DLC)</b>：去除 PDF/Office/圖片中潛藏的巨集與腳本威脅，並結合本地啟發式與 Windows Defender 深度掃描。</li>
+          <li><b>🌐 網路防護與動態白名單 (DLC)</b>：
             <ul>
               <li>自動識別並放行合法認證軟體（如 <b>Spotify、Claude、ChatGPT、Google、VS Code</b> 及您已開啟權限的軟體），避免正常連線被誤判為異常。</li>
               <li>點擊「🔍 檢查對外連線」後，任何未在白名單的連線右側皆有<b>「➕ 一鍵加入白名單」</b>按鈕，點一下即可將該軟體或 IP 納入信任白名單。</li>
             </ul>
           </li>
-          <li><b>🪤 勒索病毒與可疑程序防護（兩階段分離）</b>：
+          <li><b>🪤 勒索病毒與可疑程序防護（兩階段分離，DLC）</b>：
             提供獨立的<b>「🔍 1. 掃描可疑程序」</b>（僅掃描列出，不自動誤殺）與<b>「🛑 2. 終止可疑程序」</b>按鈕，讓您先檢視清單再決定是否終止。</li>
-          <li><b>🔒 檔案防篡改與機密文件快照（相容 Windows Update）</b>：
+          <li><b>🔒 檔案防篡改與機密文件快照（相容 Windows Update，DLC）</b>：
             <ul>
               <li><b>絕不阻擋 Windows 更新</b>：內建 Windows Update 與 <code>C:\\Windows</code> 核心白名單，系統更新完全順暢。</li>
               <li><b>📄 重要機密文件 (Word / Excel / PDF) 防篡改快照</b>：自動為您的 <code>.docx</code>、<code>.xlsx</code>、<code>.pptx</code>、<code>.pdf</code> 建立加密保險庫快照。平時可正常用 Word 編輯；萬一遭病毒竄改或加密，點擊<b>「💊 檢查並自動修復」</b>即可 0 秒原位還原！</li>
@@ -1154,9 +1156,9 @@ USER_GUIDE_SECTIONS: List[Tuple[str, str, str]] = [
         <h2 style='color:#38bdf8; margin-top:0;'>🌐 6. Google 帳號漫遊、個資保護保險庫與日常電腦管家</h2>
         <ul>
           <li><b>🌐 頂部右側 Google 登入</b>：點擊選單列最右邊的「🌐 Google 登入 (Sign in)」即可啟動瀏覽器 OAuth 授權。</li>
-          <li><b>🔒 獨立個資保護資料夾 (<code>user_profile/</code>)</b>：所有個人化習慣、記憶與日常紀錄均集中存放於受保護的 <code>user_profile/</code>，嚴格禁止上傳至公開程式碼庫 (Git)，僅在您登入 Google 並同意後才可加密備份至個人 Google Drive 或從雲端連回。</li>
+          <li><b>🔒 獨立個資保護資料夾 (<code>user_profile/</code>)</b>：個人化習慣、記憶與日常紀錄存放在你電腦的「文件\\Syntra\\user_profile」，不會放進程式碼庫 (Git)；登入 Google 並同意後才會備份到你自己的 Google Drive。注意：執行任務時，AI 需要看的畫面截圖、檔案內容與對話會傳給你選用的模型服務商（使用本機模型則不會離開電腦）。</li>
           <li><b>🧹 桌面/下載區自動整理與一鍵還原</b>：
-            點擊「🧹 整理下載區」或「🖥️ 整理桌面」會先預覽分類結果；整理後若不滿意，隨時點擊旁邊的<b>「↩️ 還原整理」</b>即可 100% 恢復原本位置！</li>
+            點擊「🧹 整理下載區」或「🖥️ 整理桌面」會先預覽分類結果；整理後若不滿意，隨時點擊旁邊的<b>「↩️ 還原整理」</b>即可依整理紀錄把檔案搬回原本位置（整理後又被移動或刪除的檔案無法還原）。</li>
           <li><b>📊 用機報告與情境切換</b>：即時統計開發、瀏覽、通訊、娛樂時長並給出護眼建議；支援一鍵切換「💻 工作 / 🎤 開會 / 🎮 娛樂 / 🌿 休息」模式。</li>
         </ul>
         """
@@ -1191,6 +1193,19 @@ USER_GUIDE_SECTIONS: List[Tuple[str, str, str]] = [
           <li><code>/audit</code>：全方位架構與資安漏洞審查　|　<code>/fix</code>：自動診斷報錯並修復程式碼</li>
           <li><code>/test</code>：自動撰寫並執行單元測試　|　<code>/git</code>：檢查 Git 狀態與產生變更摘要</li>
           <li><code>/browser</code>：深度瀏覽與擷取網頁重點　|　<code>/sec</code>：執行系統資安與防毒巡檢</li>
+        </ul>
+        """
+    ),
+    (
+        "remote_and_mcp",
+        "📡 9. 遠端控制 (Discord/TG/Webhook)、MCP 與個人資訊",
+        """
+        <h2 style='color:#38bdf8; margin-top:0;'>📡 9. 遠端控制通道、MCP 伺服器、Skills 與加密個人資訊</h2>
+        <ul>
+          <li><b>🤖 Discord / Telegram / Webhook 遠端控制</b>：前往「⚙️ 設定 → Discord / 遠端通道」，可填入 Discord Bot Token、Telegram Bot Token 或啟用本機 Webhook，出門在外也能直接用手機下指令並接收執行進度與審批通知。</li>
+          <li><b>🔌 MCP 伺服器與自訂 Skills</b>：在右側面板「🔌 Skills &amp; MCP 管理」可一鍵掛載外部 MCP 工具伺服器或匯入自訂技能，擴充讀寫資料庫、日曆、雲端硬碟等能力。</li>
+          <li><b>🔐 本機加密個人資訊</b>：於「⚙️ 設定 → 🔐 個人資訊」以本機加密保存個人基本資料（姓名、電話、Email、地址…）、信用卡、帳號密碼與證件號碼，每一筆都可以單獨設定 AI 能不能使用。密碼、卡號、證件號碼 AI 看不到，只能由程式代填；個人基本資料在你同意後 AI 才讀得到，用來填表、訂位。模型用的 API 金鑰在「設定 → API」。</li>
+          <li><b>🚀 重新檢視新手引導</b>：隨時可從頂部選單「說明 → 🚀 新手引導與功能介紹」重開 5 語系開箱引導與官網教學連結。</li>
         </ul>
         """
     ),
@@ -1381,6 +1396,14 @@ def _setup_menubar_right_google_and_help_guide(main_win: Any) -> None:
     menu_help = getattr(main_win, "menu_help", None)
     if menu_help is not None:
         menu_help.clear()
+        if hasattr(main_win, "open_onboarding_wizard"):
+            try:
+                from ui.onboarding_wizard import get_onboarding_text
+                _ob_label = get_onboarding_text("menu_action")
+            except Exception:
+                _ob_label = "🚀 新手引導與功能介紹"
+            act_onboarding = menu_help.addAction(_ob_label)
+            act_onboarding.triggered.connect(main_win.open_onboarding_wizard)
         act_guide_all = menu_help.addAction("📖 完整使用說明指南 (User Guide 總覽)")
         act_guide_all.setShortcut("F1")
         act_guide_all.triggered.connect(lambda: open_user_guide_dialog(main_win, "quickstart"))
@@ -1936,7 +1959,7 @@ def _setup_split_view_blue_border_and_input_indicator(main_win: Any) -> None:
             mode_hint = "（並排模式：點擊上方任一對話框即可切換輸入對象）" if getattr(main_win, "is_split_view", False) else ""
             card.lbl_active_agent_target.setText(
                 f"🎯 正在輸入至：<b style='color:#60a5fa;'>{html.escape(active_name)}</b> "
-                f"<span style='color:#64748b;font-weight:normal;'>{mode_hint}</span>"
+                f"<span style='color:#94a3b8;font-weight:normal;'>{mode_hint}</span>"
             )
             if hasattr(card, "text_edit") and card.text_edit is not None:
                 card.text_edit.setPlaceholderText(
@@ -2687,7 +2710,7 @@ def _install_local_guide_chat_qa_tool(main_win: Any) -> None:
             "1. 代理畫布與個別大小調整：點選上方『🕸 代理畫布』，每張代理卡片或工具卡片右下角皆有『◢』縮放控制角，滑鼠按住右下角即可自由拉寬、拉高單一代理對話框（範圍 240×175 ~ 780×640），卡片高度拉大時會自動顯示更多對話與終端機輸出；右鍵點擊卡片可選『📐 重設卡片預設大小』。\n"
             "2. 多代理並排與同時實作：點擊輸入框右上角『⚡ 多代理同時實作』或呼叫 `parallel_dispatch_tasks`，可同時分派任務給多個代理；並排模式下點擊任一對話框會呈現亮藍框 (`#38bdf8`) 代表目前輸入焦點。\n"
             "3. 快速指令庫 (`/` 與 `+` 選單)：點擊輸入框左下角『+』按鈕 →『⚡ Commands (快捷指令庫)』，或在輸入框打 `/` 即可點選執行快捷指令。\n"
-            "4. 桌面/下載自動整理與一鍵還原：在右側『🌐 Google & 習慣』分頁點擊『🧹 整理桌面』或『📥 整理下載』；若不喜歡整理結果，點擊旁邊的『↩️ 還原整理』即可根據 `organize_manifest.json` 100% 原位復原所有檔案。\n"
+            "4. 桌面/下載自動整理與一鍵還原：在右側『🌐 Google & 習慣』分頁點擊『🧹 整理桌面』或『📥 整理下載』；若不喜歡整理結果，點擊旁邊的『↩️ 還原整理』即可根據 `organize_manifest.json` 把檔案搬回原位（整理後又被移動或刪除的檔案無法還原）。\n"
             "5. 用機報告：在右側『🌐 Google & 習慣』點擊『📊 用機報告』，系統會即時掃描本機開發工具（VS Code / PyCharm / Cursor / Python / Node）、瀏覽器與資料庫紀錄，真實呈現開發與各分類分鐘數。\n"
             "6. 字體大小設定：位於上方選單『⚙️ 設定 → 一般設定 → 🔤 全介面文字大小調節』（提供下拉字級、A+/A- 及防卡頓滑桿）。\n"
             "7. 本機安全沙箱、模組化 DLC 與技能/MCP 表格：內建本機沙箱供 Agent 安全開啟檔案與執行指令；進階防毒與資安採用獨立選配 DLC 動態載入；『🛠️ 技能與 MCP』表格支援自動換行、懸停完整提示與點擊下方詳情預覽框，不必拉全螢幕也能看清楚。\n"

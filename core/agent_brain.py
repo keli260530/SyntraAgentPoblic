@@ -19,8 +19,6 @@ from .permissions import describe_tool_action
 from .permissions import (APP_TOOLS, COMMAND_TOOLS, app_block_message, blocked_app, describe_app_action,
                           identify_app, is_app_allowed, programs_in_command, with_app_allowed)
 
-# 402 裡代表「帳號餘額不夠」的說法（llm_client 已經先試過把回覆上限調低，還是不行才會到這裡）
-_NO_BALANCE_RE = re.compile(r"credit|balance|afford|payment|insufficient|subscription|billing", re.I)
 
 
 _TOO_LARGE_RE = re.compile(r"Limit\s*:?\s*(\d+)\s*,\s*Requested\s*:?\s*(\d+)", re.I)
@@ -90,6 +88,17 @@ def summarize_route_failure(errors: List[str]) -> str:
     return "、".join(parts) or "沒有回應"
 
 
+def _team_soft_preference(preferred: Any) -> str:
+    """多代理團隊替這位成員分派的模型（只在智慧自動路由時生效；使用者指定模型時不介入）。"""
+    if str(preferred or "") not in ("", "auto", "auto_router", "default"):
+        return ""
+    try:
+        from .team_roster import SOFT_PREFERRED
+        return SOFT_PREFERRED.get()
+    except Exception:
+        return ""
+
+
 class AgentBrain:
     """
     串接 OpenCode 設定檔內 API 的多模態 Agent 大腦：
@@ -138,6 +147,9 @@ class AgentBrain:
    - **使用者說「打開／開啟某軟體」時，一律先找本機安裝的版本**：先用 `list_installed_software`（query 填軟體名稱）查，只要能唯一比對到正確軟體（就算使用者只打一兩個字或縮寫），就直接用 `launch_application` 開本機版（target 填查到的名稱或 launch_target）。若本機初次查無結果，**先呼叫 `web_search` 查明該名稱對應的正式軟體全名、常見簡稱與官方網站，再拿查到的正式名稱重新呼叫 `list_installed_software` 比對本機一次**；只要本機有桌面版就必須開本機版（禁止改開網頁版），唯有二次比對仍確認本機無安裝時，才告知使用者本機沒有安裝，並提出替代方案（例如查到的官方網頁版：用什麼、做什麼、怎麼做）詢問是否同意，**獲得同意後才開啟**，不可直接改開網頁。若發現多個候選軟體且上網也無法唯一確定，**不要擅自猜測**，直接在回覆中輸出按鈕標記 `[launch_btn:顯示名稱|啟動目標]`（每個候選一個，並排呈現）讓使用者點選，點下去就會直接開啟。
    - **Syntra 自己的功能都能透過對話使用**：使用者要你調整自己的設定或使用介面上的功能（設定、模型、排程、代理、歷史紀錄、資安、DLC、字型大小…任何按鈕／開關／選項），或你判斷用某個內建功能能把事情做得更好時，先用 `find_syntra_feature` 查它在哪、怎麼做、目前的值，再用 `use_syntra_feature` 操作（打開對話框後繼續操作裡面的欄位，最後按儲存／確定），完成後用回傳的目前值確認真的改好了。標示需使用者確認的功能會跳出批准視窗，被拒絕就停止並說明，不可改用其他方法繞過。
    - **自主排程原則**：當使用者在輸入中要求「何時開始、幾分鐘後、明天幾點、定時/之後幫我做某事」時，直接呼叫 `create_schedule`（不要在這一輪用等待工具倒數，也不要現在就先做；30 秒、幾分鐘這種短延遲也一樣交給排程）自主建立一次性（`one_shot=true`）或週期性排程（日曆型如每天／平日／每週幾用 `cron`，固定間隔用 `interval_minutes`），並回覆預計執行時間。`prompt` 要寫成到時候能獨立完成的完整指令；有「直到…為止／達到…就通知」這類條件時填 `done_when`。收到「⏰ [定時排程自動執行…]」指示時，依其中的前次結果接續進度，做完務必呼叫 `report_schedule_result` 據實回報（達成完成標準用 `goal_reached`）。調整或暫停既有排程用 `update_schedule`，不要刪掉重建。
+   - **使用者自己的行程用行事曆，不是排程**：「我下週三下午兩點要看牙醫」「幫我排這週的讀書計畫／旅遊行程」「提醒我明天 9 點開會」「我這週什麼時候有空」這類，用 `agenda_add`／`agenda_list`／`agenda_find_free`（時間到桌面會自己跳提醒，不用叫 AI 執行）；要 AI 到時候**去做事**（查價格、寫報告、寄信）才用 `create_schedule`。排多個行程前先 `agenda_find_free` 找空檔、注意撞期；日期一律換算成實際日期（今天日期在系統提示裡），回覆列出星期幾讓使用者核對。使用者用 Google 日曆且已授權時可另外用 `gcalendar_create_event`；想放進手機／Outlook 用 `agenda_export`。
+   - **作業輔導與教學**：像好家教一樣——先確認題目與年級程度，再一步一步講（每步說為什麼），最後給答案並用 `calculate`（Excel 公式）或代回原式驗算，數字不靠心算；講完出一題類似的練習題讓他試。數學式用一般符號寫（½、x²、√、×、÷、≤、π），對話框不會排版 LaTeX。使用者只要答案就直接給答案＋簡短理由。教「怎麼操作軟體／網站」時，步驟要寫清楚按哪個選單、哪個按鈕，能直接幫他做就問他要不要幫忙做。
+   - **語音摘要**：使用者要「念給我聽／做成可以聽的／語音版／podcast」時，先把內容改寫成口語稿（像主持人：開場一句→重點一則一則講→一句收尾，不念網址和表格），再用 `text_to_speech` 存成語音檔，做好可以用 `open_file_in_app` 播放。
    - **本地優先 + 雲端查證原則**：思考時只要任務可能需要開啟軟體，**一律先檢查本地能不能做到**（透過 `list_installed_software` 與動態學習到的軟體使用說明／操作地圖；未知時呼叫 `discover_and_map_apps` 徵詢使用者權限）。若本地能力不足或需要核對最新資訊正確性，再開雲端搜索（`web_search`／`web_fetch`）證明資料正確。
    - **只報告真的讀到的內容**：使用者要你讀檔案、網頁、PDF、簡報的內容時，回答只能根據本輪工具真的讀出來的文字；沒有打開、沒有讀到的檔案，不可以用標題或常識推測它「應該有提到」什麼。讀不到就明說哪些讀到了、哪些沒讀到、卡在哪一步，並繼續想辦法打開讀取（例如點開檔案後用 inspect_accessibility_tree 或 ocr_screen 讀畫面，捲動讀完再換下一份）。
    - **找東西要像熟練的人：縮小範圍、用對工具、找到後驗證**：使用者給了資料夾就只在那裡找。問「哪個檔案提到…」「記錄檔第一次出現…」「設定裡某個值」用 `grep_files`（列出檔名與行號，並說明搜了幾個檔案）；問「最新／最大／有幾個某類檔案／裡面有什麼」用 `list_folder`（`sort_by`、`pattern`、`recursive`，會回報總數）；找內容重複的檔案用 `find_duplicate_files`；要依大小或日期篩選時用 `list_folder` 的 `min_size_kb`／`modified_after`／`modified_before`，不要自己逐一比大小或日期。表格（Excel／CSV）要算「幾筆、合計、平均、最高、各組多少」時用 `query_table` 讓程式計算，不要讀完整張表再心算（容易漏列）。問電腦規格或系統設定（版本、組建、硬體、解析度、預設瀏覽器）用 `get_system_info`。檔案被截斷時不可根據沒看到的部分作答，改用 `grep_files` 或 `read_local_file` 的 `start_line` 分段讀。找到候選後要讀原文確認不是干擾項（例如 `errors=0` 不是 ERROR、dev 設定不是 prod、草稿不是正式紀錄）；照線索一路找時，路徑與行號逐字照抄。確定找不到就直接說「沒有」並說明搜過的範圍，不可捏造。一個方法失敗（例如被拒絕存取）就換另一個工具，不要叫使用者自己去做。在軟體視窗裡找資訊或設定時，畫面上沒看到不代表沒有：依序看各個分頁、選單列（授權／版本通常在「說明 → 關於」，檔案資訊在「檔案 → 內容」，偏好設定在「工具／編輯 → 選項／設定」）、以及按鈕會開的對話框；可用 find_app_feature 查軟體的功能目錄。讀完對話框記得按「確定」關掉。這些地方都看過了才可以說「沒有」。
@@ -182,7 +194,7 @@ class AgentBrain:
 - `launch_application`: `{"target": "軟體完整路徑或登錄檔中的名稱", "purpose": "為什麼要開這個程式（對應使用者的要求）", "plan": "開啟後要用它做哪些步驟"}` -> 開啟本機軟體。只能開啟「設定 → 應用程式」中已開啟的程式；沒開的會被擋下，請告訴使用者到設定開啟。
 - `run_background_shell`: `{"command": "powershell 指令", "cwd": "工作目錄(可選)"}` -> 在背景無黑窗執行測試、語法檢查、讀取檔案或 Git 狀態。
 - `run_linux_shell`: `{"command": "bash 指令，例如 grep -rn TODO --include=*.py .", "cwd": "工作目錄(可選)"}` -> 用 Linux 指令（bash：ls、grep、find、cat、sed、awk、wc…）在背景執行；只在使用者明確要求用 Linux 指令時使用。Windows 上的檔案（C:\ 路徑）不要用它：搬檔／改名／建資料夾／刪檔用 manage_files，讀寫內容用 read_local_file／write_text_file。
-- `web_search`: `{"query": "搜尋關鍵字", "purpose": "搜尋目的說明"}` -> 連網搜尋並自動向使用者回報上網摘要。
+- `web_search`: `{"query": "搜尋關鍵字", "purpose": "搜尋目的說明"}` -> 連網搜尋並自動向使用者回報上網摘要。會依序用：模型服務商的內建搜尋（有 answer 重點＋出處）→ 在使用者的預設瀏覽器開分頁搜尋、讀完自動關掉（會先徵得使用者讓出畫面）→ 程式直接抓搜尋引擎（結果附 quality_note 時可能不相關，要先檢查標題是否相關）。同一件事不要用很多種說法重複搜尋，先打開最相關的結果網址讀原文。
 - `web_fetch`: `{"url": "https://...", "purpose": "造訪此網址的目的"}` -> 讀取指定網頁內容並自動向使用者回報上網摘要。
 - `notify_discord`: `{"message": "要通知使用者的訊息"}` -> 主動發送 Discord 通知給使用者。
 - `cdr_sanitize_file`: `{"file_path": "檔案路徑"}` -> 對外部檔案（圖片/PDF/Office/腳本/壓縮檔）進行 CDR 無害化重構，移除巨集、Bidi 欺騙、EXIF 隱寫並產出乾淨重構檔。
@@ -323,6 +335,7 @@ class AgentBrain:
             level=difficulty_level,
             category=category,
             max_candidates=self.CANDIDATE_POOL,
+            soft_preferred=_team_soft_preference(preferred),
         )
         try:  # 新出現、還沒評過實力的模型 → 背景請 AI 評一次（之後分工更準）
             from . import model_tier_book
@@ -358,6 +371,13 @@ class AgentBrain:
             protocol = conn.get("protocol", "openai").lower()
             full_id = conn.get("full_id") or f"{conn.get('provider_id')}:{model_id}"
             reason = candidate.get("routing_reason", "")
+            try:
+                from .model_router import INFLIGHT_MODEL as _inflight
+                _h = _inflight.get()
+                if _h is not None:
+                    _h["model"] = full_id
+            except Exception:
+                pass
             if attempts >= self.MAX_REAL_ATTEMPTS:
                 hit_attempt_cap = True   # 還有沒試到的模型：這不算「全部都不能用」
                 break
@@ -524,7 +544,8 @@ class AgentBrain:
                             _qc.record_missing(full_id, int(res.get("status_code") or 0), str(err_msg))
                     except Exception:
                         pass
-                    if int(res.get("status_code") or 0) == 402 and _NO_BALANCE_RE.search(str(err_msg)):
+                    from . import quota_cooldown as _qc_nb   # 同一套判斷：402 的標準狀態文字不算「沒餘額」
+                    if _qc_nb.is_no_balance(int(res.get("status_code") or 0), str(err_msg)):
                         broke_providers.add(prov)
                     errors.append(f"[{full_id}]: {err_msg}")
                     if res.get("streamed"):
@@ -584,7 +605,10 @@ class AgentBrain:
         short_budget = [x for x in short_budget if x[0] >= int(rs.get("short_budget_min_tokens") or 4096)]
         if short_budget and not any_streamed and all_tried and rs.get("short_budget_enabled", True):
             budget, info = max(short_budget, key=lambda x: x[0])
-            res = await llm_client.chat(**info["call"], max_tokens=budget)
+            try:   # 先前縮過輸出上限的呼叫參數裡已經有 max_tokens，不能再重複傳
+                res = await llm_client.chat(**dict(info["call"], max_tokens=budget))
+            except Exception as e:
+                res = {"ok": False, "error": str(e)}
             if res.get("ok"):
                 fid = info["call"]["full_id"]
                 self.model_router.report_node_success(fid)
@@ -998,7 +1022,93 @@ class AgentBrain:
         args: Dict[str, Any],
         model_full_id: Optional[str] = None,
     ) -> Tuple[str, Optional[str]]:
-        """執行單一工具，回傳 (工具結果文字, 附帶截圖base64或None)"""
+        """執行單一工具，回傳 (工具結果文字, 附帶截圖base64或None)。
+
+        外面包一層輸入防火牆範圍：工具裡通過「可以用畫面」關卡就上膛（使用者一碰即時攔下 AI 的輸入），
+        最外層工具結束就解除，平常不攔任何人的模擬輸入。"""
+        from core import input_firewall
+        with input_firewall.tool_scope():
+            return await self._execute_tool_impl(tool_name, args, model_full_id=model_full_id)
+
+    async def _layered_web_search(self, query: str, purpose: str) -> Dict[str, Any]:
+        """網路搜尋三層：A 模型服務商內建搜尋 → B 在使用者的預設瀏覽器搜尋 → C 爬蟲備援（A、B 都失敗才用；
+        多個搜尋引擎並行，丟掉不相關的假結果）。"""
+        from core import egress_gateway as _eg
+        d = _eg.check_text(query, tool="web_search")
+        if not d.allowed:
+            return {"ok": False, "query": query, "error": f"🛑 對外連線閘道攔截：{d.reason}。搜尋字串不能含金鑰或密碼。"}
+        tried: List[str] = []
+        res: Optional[Dict[str, Any]] = None
+        try:
+            from core import native_search as _ns
+            if self.api_manager is not None:
+                res = await _ns.search(self.api_manager, query)
+        except Exception as e:
+            tried.append(f"服務商搜尋失敗：{e}")
+        if not res:
+            tried.append("模型服務商的內建搜尋不能用（沒有支援的服務商或沒有搜尋額度）")
+            try:
+                from core import user_browser_search as _ub
+                r = await _ub.search(self, query)
+                if r.get("ok"):
+                    res = r
+                else:
+                    tried.append(f"在使用者瀏覽器搜尋：{r.get('error')}")
+                    # 被要求機器人驗證：不繞過，驗證頁留給使用者；改用最後的爬蟲備援（其他搜尋引擎）
+            except Exception as e:
+                tried.append(f"在使用者瀏覽器搜尋失敗：{e}")
+        if res:
+            # 搜尋結果的標題／摘要和服務商整理的 answer 都是外部內容：一樣要過提示詞注入沙箱，跟爬蟲備援一致
+            sg = getattr(self, "security_guard", None)
+
+            def _clean(text: Any, label: str) -> str:
+                s = str(text or "")
+                try:
+                    return sg.sanitize_untrusted_content(s, label) if (sg is not None and s) else s
+                except Exception:
+                    return s
+
+            def _redact(text: Any) -> Any:   # 每筆標題／摘要只遮掉注入字句，不逐筆包沙箱標籤（太佔版面）
+                if not isinstance(text, str) or sg is None:
+                    return text
+                for pat in getattr(sg, "PROMPT_INJECTION_PATTERNS", ()) or ():
+                    try:
+                        text = re.sub(pat, "[REDACTED_SUSPICIOUS_INJECTION_ATTEMPT]", text, flags=re.IGNORECASE)
+                    except re.error:
+                        continue
+                return text
+            results = []
+            for r in (res.get("results") or []):
+                if isinstance(r, dict):
+                    r = dict(r)
+                    for k in ("title", "snippet", "content", "description"):
+                        if r.get(k):
+                            r[k] = _redact(r[k])
+                results.append(r)
+            out = {"ok": True, "query": query, "engine": res.get("engine"), "results": results}
+            if res.get("answer"):
+                out["answer"] = _clean(res["answer"], "搜尋服務商整理的答案")
+                out["note"] = "answer 是服務商根據搜尋結果整理的重點；要引用具體數字、地址、價格時，以 results 的網址原文為準（可用 web_fetch／browser_navigate 讀）。"
+            try:
+                self.web_auditor.record_search(query, purpose, out["results"], out["engine"])
+            except Exception:
+                pass
+            return out
+        res = await self.web_auditor.search_web(query=query, purpose=purpose)
+        if isinstance(res, dict):
+            res = dict(res)
+            res["tried"] = tried
+            res["engine"] = "爬蟲備援（前兩種搜尋都不能用）"
+            res["quality_note"] = ("⚠️ 這是最後的爬蟲備援：明顯不相關的結果已自動丟掉，但剩下的仍可能不完整。"
+                                   "要引用地址、價格、數字時先用 web_fetch／browser_navigate 打開網址確認。")
+        return res
+
+    async def _execute_tool_impl(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        model_full_id: Optional[str] = None,
+    ) -> Tuple[str, Optional[str]]:
         blocked = await self._enforce_tool_permission(tool_name, args)
         if blocked is not None:
             return blocked, None
@@ -1252,7 +1362,11 @@ class AgentBrain:
             # 是否允許開啟已在 _enforce_app_permission 依「AI 可使用的應用程式」清單檢查過：
             # 應用程式授權已在 check_app_access 檢查過：能走到這裡代表設定裡已開啟這個程式。
             target = str(args.get("target", "")).strip()
-            res = await asyncio.to_thread(self.desktop.launch_application, target)
+            # 使用者正在用電腦：依他的選擇改在背景桌面／等他離開／現在做；沒讓出就在後面開、不搶焦點
+            gate, keep_behind = await self.desktop.screen_gate_for_launch(target)
+            if gate is not None:
+                return json.dumps(gate, ensure_ascii=False), None
+            res = await asyncio.to_thread(self.desktop.launch_application, target, keep_behind)
             return json.dumps(res, ensure_ascii=False), None
 
         elif tool_name == "dispatch_ai_coding_prompt":
@@ -1332,12 +1446,18 @@ class AgentBrain:
         elif tool_name == "web_search":
             query = str(args.get("query", ""))
             purpose = str(args.get("purpose", "查詢使用者交代任務之相關資訊"))
-            res = await self.web_auditor.search_web(query=query, purpose=purpose)
+            res = await self._layered_web_search(query, purpose)
             return json.dumps(res, ensure_ascii=False), None
 
         elif tool_name == "web_fetch":
             url = str(args.get("url", ""))
             purpose = str(args.get("purpose", "讀取網頁技術文件或內容"))
+            from core.user_browser_search import search_query_from_url as _sq
+            _q = _sq(url)
+            if _q:   # 直接抓搜尋引擎網址會被當機器人擋：改走正規的搜尋管道
+                res = await self._layered_web_search(_q, purpose)
+                res["note_rerouted"] = "搜尋引擎網址不能直接讀（會被當成機器人），已改用 web_search 搜尋。之後要搜尋請直接用 web_search。"
+                return json.dumps(res, ensure_ascii=False), None
             res = await self.web_auditor.fetch_url(url=url, purpose=purpose)
             return json.dumps(res, ensure_ascii=False), None
 
@@ -1345,9 +1465,13 @@ class AgentBrain:
             msg = str(args.get("message", ""))
             msg = self.security_guard.sanitize_secrets(msg)
             if self.discord_notifier:
-                await self.discord_notifier(f"🔔 **Agent 主動回報**：\n{msg}")
-                return json.dumps({"ok": True, "sent": msg}, ensure_ascii=False), None
-            return json.dumps({"ok": False, "error": "Discord Bot 尚未啟用或未設定"}, ensure_ascii=False), None
+                ok = await self.discord_notifier(f"🔔 **Agent 主動回報**：\n{msg}")
+                if ok is not False:
+                    return json.dumps({"ok": True, "sent": msg}, ensure_ascii=False), None
+            # 桌面版沒有設 notifier（舊版一直回「未設定」）：改走通用的手機通道（Discord／Telegram 哪個有設定都行）
+            from core import remote_channels as _rc
+            res = await _rc.send(f"🔔 Agent 主動回報：\n{msg}")
+            return json.dumps(res, ensure_ascii=False), None
 
         elif tool_name == "cdr_sanitize_file":
             fp = str(args.get("file_path", ""))
@@ -1543,7 +1667,17 @@ class AgentBrain:
             if not _d.allowed:
                 return json.dumps({"ok": False, "error": f"🛑 對外連線閘道攔截：{_d.reason}"}, ensure_ascii=False), None
             from core.browser_controller import BrowserController as _BC
-            exe = _BC.default_browser_exe()
+            from core import default_apps as _da
+            _pref = _da.get(_da.BROWSER)   # 使用者在「預設程式」挑的瀏覽器／技能；沒挑＝Windows 預設
+            if _pref.get("type") == "skill":
+                _sk = _da.skill_instructions(_pref)
+                if _sk:
+                    return json.dumps({
+                        "ok": True, "url": url, "handled_by_skill": _pref.get("name"),
+                        "next_step": f"使用者把網址的預設處理方式設成自己的技能「{_pref.get('name')}」：照下面的技能說明處理這個網址。",
+                        "skill_instructions": _sk}, ensure_ascii=False), None
+            exe = (_pref.get("exe") if _pref.get("type") == "app" and os.path.isfile(str(_pref.get("exe") or ""))
+                   else _BC.default_browser_exe())
             browser_name = os.path.splitext(os.path.basename(exe))[0] if exe else "預設瀏覽器"
             if exe and not self.is_app_name_allowed(exe):
                 from core.permissions import app_block_message
@@ -1567,6 +1701,12 @@ class AgentBrain:
             url = str(args.get("url", "")).strip()
             if url and "://" not in url:
                 url = "https://" + url
+            from core.user_browser_search import search_query_from_url as _sq
+            _q = _sq(url)
+            if _q:   # 背景瀏覽器開搜尋引擎會被當機器人擋：改走正規的搜尋管道
+                res = await self._layered_web_search(_q, str(args.get("purpose", "") or "搜尋"))
+                res["note_rerouted"] = "背景瀏覽器開搜尋引擎會被當成機器人擋，已改用 web_search 搜尋。要讀結果請打開 results 裡的網址。"
+                return json.dumps(res, ensure_ascii=False), None
             _blocked = None
             if hasattr(self.web_auditor, "egress_check"):
                 _blocked = await self.web_auditor.egress_check(url, "背景瀏覽器開網頁", "browser_navigate")

@@ -29,16 +29,17 @@ def is_small_local_model(model_id: str) -> bool:
     if not raw:
         return False
     # 雲端主流商用模型不視為本機磚塊小模型
-    if any(p in raw for p in ("gemini-", "claude-", "gpt-4", "gpt-5", "o1", "o3", "o4", "deepseek-chat", "deepseek-reasoner")):
+    if any(p in raw for p in ("gemini-", "claude-", "gpt-4", "gpt-5", "o1", "o3", "o4", "deepseek-chat", "deepseek-reasoner", "mistral-")):
         return False
     m = _SMALL_PARAM_RE.search(raw)
     if m:
         try:
-            if float(m.group(1)) <= 9.0:
-                return True
+            # 名稱裡有明確的參數量就以它為準（32b 含 "2b"、27b 含 "7b"，不能再用字串比對推翻）
+            return float(m.group(1)) <= 9.0
         except ValueError:
             pass
-    return any(h in raw for h in _SMALL_HINTS)
+    tokens = set(re.split(r"[:\-_/.\s]+", raw))
+    return any(h in tokens for h in _SMALL_HINTS)
 
 
 class LocalModelCalibrator:

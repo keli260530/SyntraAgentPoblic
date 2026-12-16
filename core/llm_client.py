@@ -52,10 +52,18 @@ class LLMClient:
         loop = asyncio.get_running_loop()
         # AsyncClient 綁定建立時的 event loop；換 loop（例如測試或 Discord 另開 loop）就重建
         if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            # 同時跑很多代理時，每個串流回覆都佔一條連線（最長數分鐘）：httpx 預設上限 100 條、排隊 10 秒，
+            # 第 101 個代理會直接 PoolTimeout。上限可用 SYNTRA_LLM_MAX_CONNECTIONS 調整，排隊等久一點也不要失敗。
+            import os as _os
+            try:
+                max_conn = max(10, int(_os.environ.get("SYNTRA_LLM_MAX_CONNECTIONS", "512")))
+            except ValueError:
+                max_conn = 512
             self._client = httpx.AsyncClient(
                 transport=self._transport,
-                timeout=httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0),
-                limits=httpx.Limits(max_keepalive_connections=10, keepalive_expiry=120.0),
+                timeout=httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=120.0),
+                limits=httpx.Limits(max_connections=max_conn, max_keepalive_connections=min(64, max_conn),
+                                    keepalive_expiry=120.0),
             )
             self._client_loop = loop
         return self._client

@@ -120,51 +120,125 @@ def grant_folder(path: str, sid_str: str) -> bool:
         return False
 
 
-SANDBOX_DESKTOP = "SyntraSandbox"
-_ui_ready: Dict[str, bool] = {}
+def has_ace(path: str, sid_str: str) -> bool:
+    """這個資料夾的權限清單裡是不是已經有沙箱 SID（用 SID 比對，不依賴語系文字）。"""
+    try:
+        r = subprocess.run(["icacls", str(path)], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=20, creationflags=CREATE_NO_WINDOW)
+        return sid_str.lower() in (r.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def grant_read(path: str, sid_str: str, timeout: float = 600.0) -> bool:
+    """授權 AppContainer「唯讀＋執行」某個資料夾（含子項目），例如 Python 安裝資料夾。
+    只加讀取，沙箱仍然改不到裡面的檔案；第一次對大資料夾套用要一兩分鐘。"""
+    if has_ace(path, sid_str):
+        return True
+    try:
+        r = subprocess.run(["icacls", str(path), "/grant", f"*{sid_str}:(OI)(CI)RX", "/C", "/Q"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=CREATE_NO_WINDOW)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+SANDBOX_DESKTOP = "Default"
+_ui_ready: Dict[str, object] = {}
+# WINSTA_ENUMDESKTOPS|READATTRIBUTES|ACCESSGLOBALATOMS|EXITWINDOWS 以外的最小讀取權限 + READ_CONTROL
+_WINSTA_MASK = 0x0001 | 0x0002 | 0x0020 | 0x0100 | 0x00020000
+# 重要：絕對不可以修改使用者的 WinSta0（整個登入工作階段共用的互動視窗站）。
+# 舊版把沙箱 SID 的 ACE 加到 WinSta0 上，結果之後所有新開的 Chromium / Electron 程式
+# （Chrome、VS Code、Antigravity、Discord…）的 GPU 子行程都會在沙箱內初始化 USER32 失敗
+# （0xC0000142）而閃退，直到重新開機。現在改成和 Chromium 一樣：給沙箱一個「專屬的非互動視窗站」
+# 和裡面的桌面，ACE 只加在這個專屬視窗站上，使用者的桌面完全不受影響、任何時候都能開軟體。
+_winsta_lock = threading.Lock()
+
+
+def _edit_window_object_ace(handle: int, sid_str: str, mask: int, add: bool) -> bool:
+    """在視窗站／桌面的 DACL 加上（add=True）或移除（add=False）某個 SID 的 ACE。回傳是否有變動。"""
+    import win32security
+    psid = win32security.ConvertStringSidToSid(sid_str)
+    sd = win32security.GetSecurityInfo(handle, win32security.SE_WINDOW_OBJECT,
+                                       win32security.DACL_SECURITY_INFORMATION)
+    dacl = sd.GetSecurityDescriptorDacl()
+    found = [i for i in range(dacl.GetAceCount()) if dacl.GetAce(i)[2] == psid]
+    if add:
+        if found:
+            return False
+        dacl.AddAccessAllowedAce(win32security.ACL_REVISION, mask, psid)
+    else:
+        if not found:
+            return False
+        for i in reversed(found):
+            dacl.DeleteAce(i)
+    win32security.SetSecurityInfo(handle, win32security.SE_WINDOW_OBJECT,
+                                  win32security.DACL_SECURITY_INFORMATION, None, None, dacl, None)
+    return True
+
+
+def cleanup_stale_winsta_ace() -> bool:
+    """清掉舊版殘留在使用者 WinSta0 上的沙箱 ACE。Syntra 啟動時呼叫。
+    只動 Syntra 自己的 AppContainer SID；沒有殘留時不做任何寫入。回傳是否有清掉東西。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import win32service
+        _userenv.DeriveAppContainerSidFromAppContainerName.restype = ctypes.c_long
+        sid = ctypes.c_void_p()
+        if _userenv.DeriveAppContainerSidFromAppContainerName(ctypes.c_wchar_p(PROFILE_NAME), ctypes.byref(sid)) != 0:
+            return False
+        s = wintypes.LPWSTR()
+        try:
+            if not _adv.ConvertSidToStringSidW(sid, ctypes.byref(s)):
+                return False
+            sid_str = s.value
+        finally:
+            if s:
+                _k32.LocalFree(s)
+            _adv.FreeSid(sid)
+        return _edit_window_object_ace(int(win32service.GetProcessWindowStation()), sid_str,
+                                       _WINSTA_MASK, False)
+    except Exception:
+        return False
 
 
 def _prepare_ui_objects(sid_str: str) -> Optional[str]:
     """AppContainer 行程初始化 user32 時需要能開啟視窗站與桌面，否則一啟動就 0xC0000142。
-    做法和 Chromium 一樣：只把「這個沙箱 SID」加進目前視窗站的 ACL（登出即失效），
-    並建立一個沙箱專用的隱藏桌面給它用——沙箱行程看不到、也操作不了使用者的桌面。
-    回傳 lpDesktop 字串（例如 WinSta0 底下的 SyntraSandbox），失敗回傳 None。"""
-    if _ui_ready.get(sid_str):
-        return _ui_ready.get(sid_str + "#desk")  # type: ignore[return-value]
+    做法和 Chromium 的 alternate window station 一樣：建立一個沙箱專屬的「非互動視窗站」，
+    在裡面建桌面，只在這兩個專屬物件上授權沙箱 SID。使用者的 WinSta0 / Default 桌面一律不動。
+    視窗站與桌面 handle 在 Syntra 存活期間保留重複使用，Syntra 結束時由系統自動回收。
+    回傳 lpDesktop 字串（例如 "Service-0x0-1a2b3c$\\Default"），失敗回傳 None。"""
+    global last_error
+    cached = _ui_ready.get(sid_str + "#desk")
+    if cached:
+        return cached  # type: ignore[return-value]
     try:
-        import win32security
         import win32service
-        import ntsecuritycon as nsc
-        psid = win32security.ConvertStringSidToSid(sid_str)
-
-        def _add_ace(handle, mask):
-            sd = win32security.GetSecurityInfo(handle, win32security.SE_WINDOW_OBJECT,
-                                               win32security.DACL_SECURITY_INFORMATION)
-            dacl = sd.GetSecurityDescriptorDacl()
-            for i in range(dacl.GetAceCount()):
-                if dacl.GetAce(i)[2] == psid:
-                    return
-            dacl.AddAccessAllowedAce(win32security.ACL_REVISION, mask, psid)
-            win32security.SetSecurityInfo(handle, win32security.SE_WINDOW_OBJECT,
-                                          win32security.DACL_SECURITY_INFORMATION, None, None, dacl, None)
-
-        ws = win32service.GetProcessWindowStation()
-        # WINSTA_ENUMDESKTOPS|READATTRIBUTES|ACCESSGLOBALATOMS|EXITWINDOWS 以外的最小讀取權限 + READ_CONTROL
-        _add_ace(int(ws), 0x0001 | 0x0002 | 0x0020 | 0x0100 | 0x00020000)
-        name_ws = win32service.GetUserObjectInformation(ws, 2)  # UOI_NAME
-        try:
-            desk = win32service.OpenDesktop(SANDBOX_DESKTOP, 0, False, nsc.GENERIC_ALL if hasattr(nsc, "GENERIC_ALL") else 0x10000000)
-        except Exception:
-            desk = win32service.CreateDesktop(SANDBOX_DESKTOP, 0, 0x10000000, None)  # GENERIC_ALL
-        _add_ace(int(desk), 0x000F01FF)  # DESKTOP_ALL_ACCESS（只限這個沙箱桌面）
-        lp = name_ws + "\\" + SANDBOX_DESKTOP
-        _ui_ready[sid_str] = True
-        _ui_ready[sid_str + "#desk"] = lp  # type: ignore[assignment]
-        _ui_ready["_keep_" + sid_str] = desk  # type: ignore[assignment]  # 桌面 handle 要一直留著，關掉桌面就消失
-        return lp
+        with _winsta_lock:
+            cached = _ui_ready.get(sid_str + "#desk")
+            if cached:
+                return cached  # type: ignore[return-value]
+            orig = win32service.GetProcessWindowStation()
+            # 名稱給 None 由系統產生唯一名稱；WINSTA_ALL_ACCESS | READ_CONTROL | WRITE_DAC
+            ws = win32service.CreateWindowStation(None, 0, 0x037F | 0x00020000 | 0x00040000, None)
+            _edit_window_object_ace(int(ws), sid_str, _WINSTA_MASK, True)
+            # CreateDesktop 只能在「目前行程的視窗站」裡建，短暫切過去再立刻切回（已有視窗的執行緒不受影響）
+            ws.SetProcessWindowStation()
+            try:
+                desk = win32service.CreateDesktop(SANDBOX_DESKTOP, 0, 0x10000000, None)  # GENERIC_ALL
+            finally:
+                orig.SetProcessWindowStation()
+            _edit_window_object_ace(int(desk), sid_str, 0x000F01FF, True)  # DESKTOP_ALL_ACCESS（只限沙箱桌面）
+            name_ws = win32service.GetUserObjectInformation(ws, 2)  # UOI_NAME
+            lp = name_ws + "\\" + SANDBOX_DESKTOP
+            _ui_ready["_keep_ws_" + sid_str] = ws      # handle 要留著，關掉物件就消失
+            _ui_ready["_keep_desk_" + sid_str] = desk
+            _ui_ready[sid_str + "#desk"] = lp
+            return lp
     except Exception as e:
-        global last_error
-        last_error = f"沙箱桌面準備失敗：{e}"
+        last_error = f"沙箱專屬視窗站準備失敗：{e}"
         return None
 
 
@@ -220,7 +294,12 @@ def run_in_appcontainer(cmdline: str, cwd: str, env: Dict[str, str], timeout: fl
     desktop = _prepare_ui_objects(sid_str)
     if not desktop:
         return None
+    return _spawn_and_wait(cmdline, cwd, env, timeout, job_handle, allow_network, sid, sid_str, desktop)
 
+
+def _spawn_and_wait(cmdline: str, cwd: str, env: Dict[str, str], timeout: float,
+                    job_handle: Optional[int], allow_network: bool, sid, sid_str: str,
+                    desktop: str) -> Optional[Dict[str, object]]:
     out_r, out_w = _make_pipe()
     err_r, err_w = _make_pipe()
     # stdin 接 NUL；必須是「可繼承」並列進 HANDLE_LIST，否則沙箱行程初始化會 0xC0000142

@@ -5,6 +5,7 @@ Syntra 客戶端離線授權驗章核心 (Ed25519 Public-Key Only)
 
 import base64
 import json
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -54,6 +55,14 @@ def verify_license_token(
 
     if not isinstance(payload, dict):
         return False, {}, "授權內容格式無效"
+
+    exp_raw = payload.get("expires")
+    if exp_raw is not None and exp_raw != "":
+        try:
+            if time.time() > float(exp_raw):
+                return False, payload, "授權憑證已過期，請續約或重新啟用"
+        except (TypeError, ValueError):
+            return False, payload, "授權到期時間格式無效"
 
     if required_dlc_id:
         licensed_dlc = str(payload.get("dlc_id") or "").strip()

@@ -510,6 +510,50 @@ class GhostDesktopWorker:
 
         return None, raw, f"在本機找不到可於幽靈桌面直接啟動的執行檔：「{raw}」（請先透過 list_installed_software 確認名稱）"
 
+    def unsuitable_reason(self, exe_path: str) -> str:
+        """這個程式適不適合放進背景桌面？不適合就回傳原因（空字串＝可以）。
+        - Microsoft Store 封裝版：Windows 不支援掛到次級桌面，或會共用使用者的資料。
+        - 瀏覽器：會載入使用者的設定檔與上次的分頁，關閉時又會寫回去 → 請改用 Syntra 自己的 browser_* 工具。
+        - 同一個程式已經在使用者的桌面上開著（含背景常駐）：多數程式只允許一份，新開的會跑回使用者桌面，
+          或和使用者共用同一份資料，關閉時會影響使用者。"""
+        low = (exe_path or "").lower()
+        name = os.path.basename(low)
+        if _is_packaged_path(low):
+            return ("這是 Microsoft Store 封裝版程式，背景桌面開不起來（或會共用您的資料）。"
+                    "請改用不佔畫面的 ui_* 工具，或等使用者離開電腦再用一般方式操作。")
+        windir = os.environ.get("SystemRoot", r"C:\Windows").lower()
+        if low.startswith(windir) and _has_store_alias(name):   # Windows 內建的轉接程式（記事本、小畫家）
+            return ("這個程式在這台電腦上是 Microsoft Store 版（例如 Win11 記事本），會載入使用者的分頁與工作階段，"
+                    "放進背景桌面可能影響使用者的內容。請改用不佔畫面的 ui_* 工具、直接讀寫檔案，或等使用者離開電腦。")
+        if name in _BROWSER_EXES:
+            return ("瀏覽器放進背景桌面會載入使用者自己的設定檔和分頁、關閉時還會寫回去；"
+                    "網頁操作請改用 browser_* 工具（Syntra 專用瀏覽器，本來就在背景、不搶畫面）。")
+        with self._lock:
+            mine = set(self._spawned_pids)
+        mine.add(os.getpid())
+        try:   # 只看「在使用者桌面上有可見視窗」的同名程式（背景常駐、測試用的 python 不算）
+            on_desk: Set[int] = set()
+
+            def _cb(h, _):
+                try:
+                    if win32gui.IsWindowVisible(h) and win32gui.GetWindowText(h):
+                        on_desk.add(win32process.GetWindowThreadProcessId(h)[1])
+                except Exception:
+                    pass
+                return True
+            win32gui.EnumWindows(_cb, None)   # 這個執行緒在使用者的預設桌面上
+            for pid in on_desk - mine:
+                try:
+                    if (psutil.Process(pid).name() or "").lower() == name:
+                        return (f"「{os.path.basename(exe_path)}」已經在使用者的桌面上開著（這類程式通常只允許一份），"
+                                "放進背景桌面會跑回使用者畫面或共用同一份資料。請直接對已開著的視窗用 ui_* 工具在背景操作，"
+                                "或等使用者離開電腦。")
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return ""
+
     def launch_app(
         self,
         target: str,
@@ -527,6 +571,9 @@ class GhostDesktopWorker:
         exe_path, display_name, err = self.resolve_executable(target)
         if not exe_path:
             return {"ok": False, "error": err or f"無法解析軟體：{target}"}
+        why_not = self.unsuitable_reason(exe_path)
+        if why_not:
+            return {"ok": False, "unsuitable_for_ghost": True, "error": why_not, "executable": exe_path}
 
         before_hwnds = {w["hwnd"] for w in self.get_windows_info()}
         cmd_line = subprocess.list2cmdline([exe_path])
@@ -595,6 +642,15 @@ class GhostDesktopWorker:
 
         if matched_win is not None:
             hwnd = int(matched_win["hwnd"])
+            real_exe = _process_exe(int(matched_win.get("pid") or root_pid))
+            if _is_packaged_path(real_exe):
+                # 例如 Win11 記事本：System32 的 notepad.exe 只是轉接，真正跑的是市集封裝版，
+                # 會載入使用者的分頁與工作階段 → 正常關閉（讓它自己存回），不放在背景桌面做
+                self.close_window_or_process(hwnd, force=False)
+                return {"ok": False, "unsuitable_for_ghost": True, "executable": real_exe,
+                        "error": (f"「{display_name}」實際上是 Microsoft Store 封裝版程式，會和您桌面上的同一套資料"
+                                  "（分頁、工作階段）共用，放在背景桌面做可能影響您的內容，已正常關閉。"
+                                  "請改用不佔畫面的 ui_* 工具、直接讀寫檔案，或等使用者離開電腦再用一般方式操作。")}
             try:
                 from core.app_discovery_and_launcher import wake_up_chromium_accessibility
                 self._executor.call(self.h_desk, wake_up_chromium_accessibility, hwnd, timeout=2.0)
@@ -1331,10 +1387,16 @@ class GhostDesktopWorker:
                         win32gui.PostMessage(int(w["hwnd"]), win32con.WM_CLOSE, 0, 0)
                     except Exception:
                         pass
-            if force:
+            if force:   # 只有明確要求才強制結束（會丟掉沒存的內容）
                 time.sleep(0.2)
-            ok = self.terminate_process(val) if (force or psutil.pid_exists(val)) else True
-            return {"ok": ok, "pid": val}
+                return {"ok": self.terminate_process(val), "pid": val, "forced": True}
+            for _ in range(25):   # 正常關閉：給程式時間自己收尾、存回工作階段
+                if not psutil.pid_exists(val):
+                    return {"ok": True, "pid": val}
+                time.sleep(0.2)
+            return {"ok": False, "pid": val, "still_running": True,
+                    "error": "已送出關閉，但程式還沒結束（可能在問要不要儲存）。請用 ghost_inspect_window 看一下；"
+                             "確定內容不要了才用 force=true 強制結束。"}
 
         return {"ok": False, "error": f"目標 {val} 不屬於幽靈桌面，為保護主桌面程式已拒絕關閉。"}
 
@@ -1348,6 +1410,38 @@ class GhostDesktopWorker:
                 except Exception:
                     pass
                 self.h_desk = None
+
+
+_BROWSER_EXES = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"}
+
+
+def _is_packaged_path(path: str) -> bool:
+    low = (path or "").lower().replace("/", "\\")
+    return "\\windowsapps\\" in low or low.startswith("shell:appsfolder")
+
+
+def _has_store_alias(exe_name: str) -> bool:
+    """Windows 的「應用程式執行別名」：System32 的 notepad.exe 在裝了市集版記事本後只是轉接。
+    %LOCALAPPDATA%/Microsoft/WindowsApps 底下（或其套件子資料夾）有同名別名＝實際跑的是市集版。"""
+    if not exe_name:
+        return False
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps")
+    try:
+        if os.path.exists(os.path.join(base, exe_name)):
+            return True
+        for sub in os.listdir(base):
+            if os.path.exists(os.path.join(base, sub, exe_name)):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _process_exe(pid: int) -> str:
+    try:
+        return psutil.Process(pid).exe() or ""
+    except Exception:
+        return ""
 
 
 # 全域單例（主程式與 DesktopController / ScreenStreamer 共用）

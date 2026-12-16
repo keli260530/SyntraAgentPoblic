@@ -274,9 +274,12 @@ class ApiManager:
                         _normalize_provider(item)
                         k_clean = (item.get("api_key") or "").strip()
                         if k_clean and k_clean != LOCAL_PLACEHOLDER_KEY and not is_local_endpoint(item.get("base_url", "")):
-                            if k_clean in seen_cloud_keys:
+                            # 只去掉「金鑰、網址、協定都一樣」的真重複；同一把金鑰接不同端點（原生／相容模式）是使用者刻意設的，不能刪
+                            dup_key = (k_clean, str(item.get("base_url") or "").rstrip("/").lower(),
+                                       str(item.get("protocol") or "").lower())
+                            if dup_key in seen_cloud_keys:
                                 continue
-                            seen_cloud_keys.add(k_clean)
+                            seen_cloud_keys.add(dup_key)
                         deduped.append(item)
                     if len(deduped) != len(data):
                         self._save(deduped)
@@ -330,6 +333,10 @@ class ApiManager:
                 item["api_key"] = ""
             results.append(item)
         return results
+
+    def has_usable_model(self) -> bool:
+        """是否至少接好一個能用的模型（任一家雲端填了 Key，或本機端點免 Key）。不假設哪一家。"""
+        return any(item.get("has_key") for item in self.get_models_catalog())
 
     def get_models_catalog(self) -> List[Dict[str, Any]]:
         catalog = []
@@ -813,6 +820,7 @@ class ApiManager:
         candidate_models: Optional[List[str]] = None,
         allow_endpoint_probe: bool = False,
         provider_name: str = "",
+        probe_other_providers: bool = False,
     ) -> Dict[str, Any]:
         """
         多階段智慧 API Key 與模型連線驗證：
@@ -861,9 +869,16 @@ class ApiManager:
                 fetched_chat_models = [m for m in m_res["models"] if is_chat_capable_model_name(m)]
             else:
                 err_txt = str(m_res.get("error") or "")
+                auth_failed = "401" in err_txt or "invalid" in err_txt.lower() or "unauthorized" in err_txt.lower()
+                if allow_endpoint_probe and auth_failed and not probe_other_providers:
+                    # 認不出的金鑰不能拿去其他服務商一家一家試（等於把金鑰送給十家第三方）
+                    return {
+                        "ok": False, "invalid_key": True,
+                        "error": (f"API Key 在 {url_base} 驗證失敗：{err_txt}。如果這是其他服務商的金鑰，"
+                                  "請在「服務商」選擇正確的公司，或填入它的 Base URL 後再測試。"),
+                    }
                 if (
-                    allow_endpoint_probe
-                    and ("401" in err_txt or "invalid" in err_txt.lower() or "unauthorized" in err_txt.lower())
+                    allow_endpoint_probe and probe_other_providers and auth_failed
                 ):
                     matched_ep = await self._probe_ambiguous_sk_endpoint(key, url_base)
                     if matched_ep:

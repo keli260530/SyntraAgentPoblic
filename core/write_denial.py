@@ -17,7 +17,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 # 會新增或改寫檔案、而且會先請使用者批准的工具
-WRITE_TOOLS = frozenset({"write_text_file", "office_write_section", "apply_file_organization", "manage_files"})
+WRITE_TOOLS = frozenset({"write_text_file", "office_write_section", "edit_word_document", "apply_file_organization", "manage_files"})
 
 _SAVE_KEYS = re.compile(r"^(ctrl|control)\s*\+\s*(shift\s*\+\s*)?s$|^f12$", re.I)
 _SAVE_NAMES = re.compile(r"^(儲存|存檔|另存|另存新檔|保存|save|save as|save as…|save as\.\.\.)$", re.I)

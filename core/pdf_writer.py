@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -440,63 +441,120 @@ def build_html(content: str, page: str = "a4", page_numbers: bool = False, title
 
 
 # ---------------------------------------------------------------- 列印
-def find_browser() -> Optional[str]:
+def find_browsers() -> List[str]:
+    """可用來列印的 Chromium 系瀏覽器（預設瀏覽器優先，再來 Edge、Chrome），不重複。"""
+    out: List[str] = []
+    seen = set()
     try:
         from .browser_controller import BrowserController
-        for p in BrowserController._candidate_browser_paths():
-            if p and Path(p).is_file():
-                return str(p)
+        cands = [str(p) for p in BrowserController._candidate_browser_paths() if p]
     except Exception:
-        pass
+        cands = []
     for exe in ("msedge", "chrome", "chromium", "brave"):
         found = shutil.which(exe)
         if found:
-            return found
-    return None
+            cands.append(found)
+    for c in cands:
+        key = os.path.normcase(os.path.abspath(c))
+        if key not in seen and Path(c).is_file():
+            seen.add(key)
+            out.append(c)
+    return out
+
+
+def find_browser() -> Optional[str]:
+    b = find_browsers()
+    return b[0] if b else None
 
 
 last_error = ""
+ATTEMPT_TIMEOUT = 45   # 每個瀏覽器最多等幾秒；正常 1～5 秒就印好
 
 
-def html_to_pdf(html_text: str, out_path: Union[str, Path], timeout: int = 90,
+def _kill_tree(proc: "subprocess.Popen") -> None:
+    """結束瀏覽器和它開出來的所有子程序（只動這次自己開的那一組）。"""
+    try:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=15,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _print_once(exe: str, src: Path, tmp_pdf: Path, profile: Path, timeout: float) -> Tuple[bool, str]:
+    """用一個瀏覽器印一次。PDF 寫好、大小穩定就算完成（有時瀏覽器印完不會自己結束，不必等它）。"""
+    cmd = [exe, "--headless=new", "--disable-gpu", "--in-process-gpu", "--no-first-run",
+           "--no-default-browser-check", "--disable-extensions", "--allow-file-access-from-files",
+           "--disable-background-networking", "--disable-component-update", "--no-service-autorun",
+           f"--user-data-dir={profile}", "--no-pdf-header-footer", "--print-to-pdf-no-header",
+           "--virtual-time-budget=4000", f"--print-to-pdf={tmp_pdf}", src.resolve().as_uri()]
+    log_path = profile.parent / f"{profile.name}.log"
+    # 輸出寫到檔案而不是管線：瀏覽器的子程序若沒結束，也不會讓我們卡在等管線關閉
+    with open(log_path, "w", encoding="utf-8", errors="replace") as logf:
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        t0 = time.monotonic()
+        last_size, stable = -1, 0
+        while time.monotonic() - t0 < timeout:
+            done = proc.poll() is not None
+            size = tmp_pdf.stat().st_size if tmp_pdf.is_file() else -1
+            if size >= 200 and size == last_size:
+                stable += 1
+            else:
+                stable = 0
+            last_size = size
+            if done or stable >= 3:   # 結束了，或 PDF 已寫好且 1.5 秒沒再變大
+                break
+            time.sleep(0.5)
+        timed_out = proc.poll() is None and not (tmp_pdf.is_file() and tmp_pdf.stat().st_size >= 200)
+        if proc.poll() is None:
+            _kill_tree(proc)
+    if tmp_pdf.is_file() and tmp_pdf.stat().st_size >= 200:
+        return True, ""
+    try:
+        tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-300:]
+    except OSError:
+        tail = ""
+    name = Path(exe).stem
+    if timed_out:
+        return False, f"{name} 列印超過 {int(timeout)} 秒沒有完成"
+    return False, f"{name} 沒有產出 PDF：{tail}" if tail else f"{name} 沒有產出 PDF"
+
+
+def html_to_pdf(html_text: str, out_path: Union[str, Path], timeout: int = ATTEMPT_TIMEOUT,
                 base_dir: Optional[Union[str, Path]] = None) -> bool:
-    """用無頭 Edge／Chrome 列印。base_dir：HTML 裡相對路徑圖片的基準資料夾。"""
+    """用無頭 Edge／Chrome 列印；第一個瀏覽器卡住或失敗就換下一個再試。base_dir：相對路徑圖片的基準資料夾。"""
     global last_error
     last_error = ""
-    exe = find_browser()
-    if not exe:
+    browsers = find_browsers()
+    if not browsers:
         last_error = "找不到 Edge 或 Chrome，無法產生 PDF。"
         return False
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="syntra_pdf_"))
+    src_dir = Path(base_dir) if base_dir and Path(base_dir).is_dir() else work
+    src = src_dir / f".syntra_pdf_{os.getpid()}_{id(html_text)}.html"
+    errors: List[str] = []
     try:
-        src_dir = Path(base_dir) if base_dir and Path(base_dir).is_dir() else work
-        src = src_dir / f".syntra_pdf_{os.getpid()}_{id(html_text)}.html"
         src.write_text(html_text, encoding="utf-8")
-        tmp_pdf = work / "out.pdf"
-        cmd = [exe, "--headless=new", "--disable-gpu", "--in-process-gpu", "--no-first-run",
-               "--no-default-browser-check", "--disable-extensions", "--allow-file-access-from-files",
-               f"--user-data-dir={work / 'profile'}", "--no-pdf-header-footer", "--print-to-pdf-no-header",
-               "--virtual-time-budget=4000", f"--print-to-pdf={tmp_pdf}", src.resolve().as_uri()]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=flags,
-                                  text=True, encoding="utf-8", errors="replace")
-        except subprocess.TimeoutExpired:
-            last_error = f"瀏覽器列印超過 {timeout} 秒沒有完成。"
-            return False
-        finally:
-            try:
-                src.unlink()
-            except OSError:
-                pass
-        if not tmp_pdf.is_file() or tmp_pdf.stat().st_size < 200:
-            last_error = ("瀏覽器沒有產出 PDF：" + (proc.stderr or proc.stdout or "").strip()[-300:]) or "瀏覽器沒有產出 PDF"
-            return False
-        shutil.move(str(tmp_pdf), str(out))
-        return True
+        for k, exe in enumerate(browsers[:3]):
+            tmp_pdf = work / f"out{k}.pdf"
+            ok, err = _print_once(exe, src, tmp_pdf, work / f"profile{k}", min(timeout, ATTEMPT_TIMEOUT))
+            if ok:
+                shutil.move(str(tmp_pdf), str(out))
+                return True
+            errors.append(err)
+        last_error = "；".join(errors) + "。請稍後再試（瀏覽器可能正在更新），或關掉卡住的瀏覽器視窗。"
+        return False
     finally:
+        try:
+            src.unlink()
+        except OSError:
+            pass
         shutil.rmtree(work, ignore_errors=True)
 
 

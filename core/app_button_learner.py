@@ -697,6 +697,8 @@ def _probe_single_control_live_sync(
     action_used = ""
     expanded_via_pattern = False
     toggled_via_pattern = False
+    reselect_after = None  # 切換分頁後要切回去的原本那一頁
+    kind_now = str(meta.get("kind") or "").lower()
     try:
         if risk_level == "safe_expand":
             try:
@@ -707,21 +709,28 @@ def _probe_single_control_live_sync(
                     action_used = "uia_expand"
             except Exception:
                 pass
-            if not action_used:
+            if not action_used and kind_now == "tab":
+                # 分頁：記下原本選的那一頁，看完切回去
                 try:
                     sp = ctrl.GetSelectionItemPattern()
                     if sp is not None:
+                        try:
+                            container = sp.SelectionContainer
+                            prev = container.GetSelectionPattern().GetSelection() if container else []
+                            reselect_after = prev[0] if prev else None
+                        except Exception:
+                            reselect_after = None
+                        if reselect_after is None:
+                            return result  # 不知道怎麼切回去就不切
                         sp.Select()
                         action_used = "uia_select"
                 except Exception:
                     pass
             if not action_used:
-                try:
-                    ctrl.Invoke()
-                    action_used = "uia_invoke"
-                except Exception:
-                    ctrl.Click()
-                    action_used = "uia_click"
+                # 沒有「展開」能力的選單項目／清單項目：Invoke 等於真的執行那個指令（儲存、貼上、列印…）
+                # 或改掉選取狀態而且還原不了，一律不觸發，只保留懸停學到的提示
+                result["not_probed"] = "沒有可還原的展開方式，為了安全不觸發"
+                return result
         elif risk_level == "safe_toggle":
             try:
                 tp = ctrl.GetTogglePattern()
@@ -732,8 +741,9 @@ def _probe_single_control_live_sync(
             except Exception:
                 pass
             if not action_used:
-                ctrl.Click()
-                action_used = "uia_click"
+                # 選項按鈕（RadioButton）等沒有 Toggle 能力的控制項：點下去會改掉設定且無法切回，不觸發
+                result["not_probed"] = "沒有可還原的切換方式，為了安全不觸發"
+                return result
         elif risk_level == "reversible_dialog":
             try:
                 ctrl.Invoke()
@@ -774,6 +784,12 @@ def _probe_single_control_live_sync(
             if tp is not None:
                 tp.Toggle()
                 time.sleep(0.15)
+        elif reselect_after is not None:
+            try:
+                reselect_after.GetSelectionItemPattern().Select()
+                time.sleep(0.15)
+            except Exception:
+                reverted = False
         elif effect.get("opened_dialogs") or effect.get("category") in ("opens_submenu", "opens_dialog"):
             auto.SendKeys("{Esc}")
             time.sleep(0.22)

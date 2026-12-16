@@ -54,15 +54,18 @@ AGENT_PERMISSION_CATEGORIES: List[Tuple[str, str, str, str, Tuple[str, ...]]] = 
       "ui_read_text", "watch_video", "ghost_list_windows", "ghost_inspect_window", "computer_read_pages")),
     ("browser", "瀏覽器自動化", "開啟網頁、點擊、輸入、擷取內容", ALLOW,
      ("browser_navigate", "browser_screenshot", "browser_extract", "browser_click", "browser_type", "browser_close",
-      "open_url_for_user")),
-    ("web", "網路搜尋與讀取網頁", "搜尋網路、下載網頁內容", ASK, ("web_search", "web_fetch")),
+      "open_url_for_user", "find_places", "extract_products")),
+    ("web", "網路搜尋與讀取網頁", "搜尋網路、下載網頁內容、查新聞與行情", ASK,
+     ("web_search", "web_fetch", "news_search", "market_quote", "find_images")),
+    ("location", "取得目前位置", "用 Windows 定位服務查這台電腦現在的位置（找附近的餐廳、店家）；位置是個資", ASK,
+     ("get_current_location",)),
     ("google_read", "讀取 Google 資料", "讀郵件、搜尋雲端硬碟、查看日曆", ALLOW,
      ("gmail_list_messages", "gmail_read_message", "gdrive_search_files", "gcalendar_list_events",
       "google_open_service", "sync_user_habits")),
     ("google_write", "寄信與修改 Google 資料", "寄出郵件、上傳檔案、建立活動、編輯文件或試算表", ASK,
      ("gmail_send_message", "gdrive_upload_file", "gcalendar_create_event", "gdocs_create_or_append", "gsheets_action")),
-    ("outbound", "對外傳送訊息", "傳 Discord 通知、把提示詞送給其他 AI 編碼工具", ALLOW,
-     ("notify_discord", "dispatch_ai_coding_prompt")),
+    ("outbound", "對外傳送訊息", "傳 Discord／Telegram 通知和檔案到你自己的手機、把提示詞送給其他 AI 編碼工具", ALLOW,
+     ("notify_discord", "send_to_phone", "dispatch_ai_coding_prompt")),
     ("system_config", "安裝技能與修改設定", "安裝新技能、新增或修改 AI 服務的 API 設定、加入網域白名單", ASK,
      ("install_skill", "configure_api_provider", "add_domain_whitelist")),
     ("active_defense", "主動防禦動作", "結束可疑程式、封鎖 IP、隔離或粉碎檔案、反擊、系統急救、鎖定檔案", ASK,
@@ -161,6 +164,9 @@ def _assoc_executable(path_or_name: str) -> str:
         return ""
 
 
+_QUOTED_RE = re.compile(r'"(?:[^"`\\]|[`\\].)*"|\'[^\']*\'', re.S)
+
+
 def programs_in_command(cmd: str) -> List[str]:
     """一段指令會開啟／執行哪些程式：Start-Process / start / Invoke-Item / explorer 的目標、
     明確寫出的 .exe/.lnk 路徑，以及每段指令開頭、屬於已知應用程式的指令（例如 code、winword）。"""
@@ -180,7 +186,10 @@ def programs_in_command(cmd: str) -> List[str]:
         add(next(g for g in m.groups() if g))
     for m in _EXE_RE.finditer(text):
         add(next(g for g in m.groups() if g))
-    for seg in _SEGMENT_SPLIT_RE.split(text):
+    # 逐段看「指令開頭」時先拿掉引號裡的內容：python -c "…多行程式…" 裡某一行剛好以 line／code 開頭，
+    # 不是要開 LINE／VS Code（實測多代理寫程式時被誤擋）。引號裡明寫的 .exe 路徑上面 _EXE_RE 已經看過了。
+    unquoted = _QUOTED_RE.sub('""', text)
+    for seg in _SEGMENT_SPLIT_RE.split(unquoted):
         first = seg.strip().lstrip("&").strip().split(" ", 1)[0].strip('"\'') if seg.strip() else ""
         if not first:
             continue
@@ -462,6 +471,7 @@ _PLAIN_ACTIONS = {
     "gdocs_create_or_append": lambda a: "建立或編輯 Google 文件",
     "gsheets_action": lambda a: "讀取或編輯 Google 試算表",
     "notify_discord": lambda a: "傳一則 Discord 通知",
+    "send_to_phone": lambda a: "傳到你的手機" + (f"：{len(a.get('files') or [])} 個檔案" if a.get("files") else "：一則訊息"),
     "dispatch_ai_coding_prompt": lambda a: "把指令送給其他 AI 編碼工具",
     "install_skill": lambda a: "安裝一個新技能",
     "configure_api_provider": lambda a: "新增或修改 AI 服務的連線設定",

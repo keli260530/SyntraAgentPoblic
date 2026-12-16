@@ -44,7 +44,7 @@ MODULES: Tuple[Module, ...] = (
     Module(
         id="core",
         name="核心引擎",
-        summary="AI 代理大腦、模型路由、API 伺服器（server.py / 無介面模式）",
+        summary="AI 代理大腦、模型路由、無介面 API 伺服器（syntra_headless.py）",
         packages=(
             "fastapi>=0.110.0",
             "uvicorn>=0.29.0",
@@ -57,7 +57,7 @@ MODULES: Tuple[Module, ...] = (
             "psutil>=5.9.0",
             "pywin32>=306; sys_platform == 'win32'",
         ),
-        paths=("core", "server.py", "syntra_headless.py"),
+        paths=("core", "syntra_headless.py"),
         required=True,
         size_mb=120,
     ),

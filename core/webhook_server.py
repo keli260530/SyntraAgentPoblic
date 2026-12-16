@@ -33,6 +33,7 @@ from typing import Any, Dict, Optional, Tuple
 MAX_BODY = 64 * 1024
 MAX_SKEW = 300
 REPLAY_TTL = 600
+GITHUB_REPLAY_TTL = 7 * 24 * 3600
 DEFAULT_PORT = 8765
 
 
@@ -67,14 +68,24 @@ def verify(secret: str, headers: Dict[str, str], body: bytes, now: Optional[floa
         if not sig:
             return False, "缺少簽章標頭（X-Syntra-Signature 或 X-Hub-Signature-256）", ""
         expected = sign(secret, body)
-    if not hmac.compare_digest(sig.strip(), expected):
+    if not hmac.compare_digest(sig.strip().lower(), expected):
         return False, "簽章不符", fmt
     if seen is not None:
         for k in [k for k, exp in seen.items() if exp < now]:
             seen.pop(k, None)
-        if sig in seen:
+        # 用「正規化後的簽章」當防重放的鍵：原始標頭可以在尾端加空白，每種寫法都會被當成新簽章
+        keys = [expected]
+        ttl = REPLAY_TTL
+        if fmt == "github":
+            # GitHub 格式沒有時間戳，只能靠記住更久＋每次投遞的唯一編號擋重放
+            ttl = GITHUB_REPLAY_TTL
+            delivery = str(headers.get("x-github-delivery") or "").strip().lower()
+            if delivery:
+                keys.append("delivery:" + delivery)
+        if any(k in seen for k in keys):
             return False, "重複的請求（同一個簽章已用過）", fmt
-        seen[sig] = now + REPLAY_TTL
+        for k in keys:
+            seen[k] = now + ttl
     return True, "", fmt
 
 

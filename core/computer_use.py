@@ -461,6 +461,10 @@ async def read_pages(desk, hwnd: int, args: Dict[str, Any], stopped, sanitize=la
         return {"ok": False, "error": f"next_key 只能是：{', '.join(sorted(PAGE_KEYS))}"}
     max_pages = max(1, min(int(args.get("max_pages") or 150), 400))
     keywords = [str(k) for k in (args.get("keywords") or []) if str(k).strip()]
+    from core import input_firewall
+    if not input_firewall.may_take_focus():
+        return {"ok": False, "interrupted_by_user": True,
+                "message": "使用者已經接手滑鼠鍵盤，沒有把視窗拉到前景（不跟使用者搶）。請改用不佔畫面的方式。"}
     if win32gui.IsIconic(hwnd):
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
     try:
@@ -554,8 +558,15 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
     sec = getattr(brain, "security_guard", None)
     desk = getattr(brain, "desktop", None)
 
+    act = {"t0": None}   # 開始動手的時間：之後使用者一碰鍵盤滑鼠就停
+
+    def user_back() -> bool:
+        t0 = act["t0"]
+        fn = getattr(desk, "user_touched_since", None)
+        return bool(t0 is not None and fn is not None and fn(t0))
+
     def stopped() -> bool:
-        return bool(sec is not None and sec.emergency_stop_triggered)
+        return bool(sec is not None and sec.emergency_stop_triggered) or user_back()
 
     def result(**kw) -> Tuple[str, Optional[str]]:
         return json.dumps(kw, ensure_ascii=False), None
@@ -568,13 +579,30 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
         if stopped():
             return result(ok=False, message="緊急停止開關已啟動，已中止所有桌面操作。")
         if desk is not None:
-            ok_slot, reason = await desk.wait_for_safe_foreground_slot()
+            what = {"computer_key": f"按快捷鍵 {str(args.get('keys', ''))[:20]}", "computer_scroll": "捲動畫面",
+                    "computer_drag": "拖曳滑鼠", READ_PAGES_TOOL: "逐頁翻閱視窗"}.get(name, "操作畫面")
+            try:
+                ok_slot, reason = await desk.wait_for_safe_foreground_slot(action=what)
+            except TypeError:   # 舊介面（測試替身）沒有 action 參數
+                ok_slot, reason = await desk.wait_for_safe_foreground_slot()
             if not ok_slot:
                 return result(ok=False, deferred_by_dnd=True, message=reason)
+        act["t0"] = time.monotonic()
+
+        def interrupted(what_done: str, **extra) -> Tuple[str, Optional[str]]:
+            fn = getattr(desk, "interrupted_result", None)
+            base = fn(what_done) if fn else {"ok": False, "interrupted_by_user": True,
+                                             "message": f"{what_done}途中使用者動了鍵盤或滑鼠，已停下。"}
+            base.update(extra)
+            return result(**base)
 
         if name == READ_PAGES_TOOL:
             sanitize = getattr(sec, "sanitize_secrets", None) or (lambda t: t)
-            return result(**await read_pages(desk, int(args.get("hwnd") or 0), args, stopped, sanitize))
+            res = await read_pages(desk, int(args.get("hwnd") or 0), args, stopped, sanitize)
+            if user_back():   # 讀到的部分照樣交回，並說明是被打斷的
+                res["interrupted_by_user"] = True
+                res["note"] = "翻頁途中使用者動了鍵盤或滑鼠，已停下；以上是停下前讀到的內容。"
+            return result(**res)
 
         if name == "computer_key":
             from core.agent_cursor_controller import agent_cursor
@@ -585,6 +613,8 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
             before_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
             agent_cursor.emit_type(label=f"快捷鍵 {keys[:24]}")
             n = await asyncio.to_thread(press_chords, chords, int(args.get("repeat") or 1), stopped)
+            if user_back():
+                return interrupted("按快捷鍵", pressed=n)
             await asyncio.sleep(0.10)
             after_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
             return result(
@@ -609,12 +639,16 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
                 await asyncio.to_thread(desk.move_mouse_humanlike, x, y, 0.25, f"滾動 {direction}")
             else:
                 mouse.position = (x, y)
+            if user_back():
+                return interrupted("捲動")
             agent_cursor.emit_scroll(x, y, direction=direction, amount=amount)
             for _ in range(amount):
                 if stopped():
                     break
                 mouse.scroll(dx, dy)
                 await asyncio.sleep(0.04)
+            if user_back():
+                return interrupted("捲動")
             return result(ok=True, x=x, y=y, direction=direction, amount=amount)
 
         if name == "computer_drag":
@@ -640,6 +674,8 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
                     desk.move_mouse_humanlike(fx, fy, 0.25, "拖曳起點")
                 else:
                     mouse.position = (fx, fy)
+                if user_back():   # 還沒按下就發現使用者回來了：不拖
+                    return False
                 agent_cursor.emit_drag(fx, fy, phase="start", label="按住拖曳")
                 mouse.press(Button.left)
                 try:
@@ -652,6 +688,7 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
                     time.sleep(0.08)
                 finally:
                     mouse.release(Button.left)
+                return True
 
             # 拖曳前後：起點／終點落在哪個元件、路徑中段的畫面有沒有變（讓模型知道這次拖曳到底有沒有效果）
             from core.execution_engine import gui_grounder, post_verifier
@@ -669,7 +706,9 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
             span_warning = drag_span_warning((fx, fy), (tx, ty), start_hit, end_hit)
             before_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
             before_img = await asyncio.to_thread(_grab_gray, box)
-            await asyncio.to_thread(_drag)
+            dragged = await asyncio.to_thread(_drag)
+            if not dragged or user_back():
+                return interrupted("拖曳", dragged=bool(dragged))
             await asyncio.sleep(0.15)
             after_snap = await asyncio.to_thread(post_verifier.capture_snapshot, False)
             after_img = await asyncio.to_thread(_grab_gray, box)

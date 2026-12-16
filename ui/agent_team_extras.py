@@ -42,7 +42,7 @@ _BAR_STYLE = """
 #canvasBar QPushButton { background: #1a2030; color: #cbd5e1; border: 1px solid rgba(255,255,255,0.08);
     border-radius: 6px; padding: 3px 10px; font-size: 12px; }
 #canvasBar QPushButton:hover { background: #24304a; color: #38bdf8; border-color: #38bdf8; }
-#canvasBar QLabel { color: #64748b; font-size: 11px; }
+#canvasBar QLabel { color: #94a3b8; font-size: 11px; }
 """
 
 
@@ -165,6 +165,39 @@ class AgentTeamExtrasMixin:
                 print(f"[canvas] 圖片文字辨識失敗：{e}")
             self._team_bridge.team_event.emit("changed")
         threading.Thread(target=work, daemon=True).start()
+
+    def _team_run_note(self, node_id: str):
+        """便利貼「▶ 交給團隊執行」：連著它的代理（含串在一起的隊友）組成團隊，由組長（⭐ 主控）分工完成。"""
+        team.set_leader_preference(getattr(self, "_main_agent_id", None))
+        brain = getattr(self, "agent_brain", None)
+
+        def picker(agent_id: str, role: str, busy):
+            slot = self.agent_slots.get(agent_id)
+            if slot is None or getattr(slot, "model_id", None) or brain is None:
+                return None          # 使用者替這個代理指定了模型：尊重使用者
+            from core import team_roster
+            if not team_roster.global_is_auto(brain):
+                return None
+            pick = team_roster.pick_model(brain, role, busy=busy)
+            return pick.get("full_id") if pick else None
+
+        def ranker(agent_id: str) -> float:
+            """推選組長用：這個代理會用的模型（自己指定的、團隊分派的或全域）實力分數。"""
+            slot = self.agent_slots.get(agent_id)
+            mid = (getattr(slot, "model_id", None) if slot else None) or team.members[agent_id].model
+            router = getattr(brain, "model_router", None)
+            if not mid or router is None:
+                return 0.0
+            vec = router.inspect_capability_vector(mid.split(":", 1)[-1], full_id=mid)
+            return min(vec.strength(), vec.reasoning)
+
+        def run():
+            res = team.start_team_task(node_id, picker=picker, ranker=ranker)
+            msg = (f"👥 已交給團隊：組長「{self._team_name_of(res['leader'])}」（{res.get('how') or '單人'}）開始分工（{len(res['team'])} 位）"
+                   if res.get("ok") else f"⚠️ {res.get('error') or '交給團隊失敗'}")
+            QTimer.singleShot(0, lambda: (self.statusBar().showMessage(msg, 8000), self.agent_canvas.refresh()))
+
+        threading.Thread(target=run, daemon=True, name="team-run-note").start()
 
     def _team_remove_tool(self, node_id: str):
         team.remove_tool(node_id)
@@ -326,6 +359,14 @@ class AgentTeamExtrasMixin:
         own = self._team_model_label(agent_id)
         if own:
             return own
+        try:  # 組長分派的模型（智慧路由時依角色挑、分散廠商；失敗會自動換下一個）
+            from core.agent_team import team as _tm
+            from core.team_roster import role_label
+            mem = _tm.members.get(agent_id)
+            if mem is not None and mem.model:
+                return f"👥 {role_label(mem.role)}：{mem.model.split(':', 1)[-1][:24]}"
+        except Exception:
+            pass
         combo = getattr(self, "combo_models", None)
         cur = combo.currentText().split("·")[-1].strip() if combo is not None and combo.count() else ""
         return f"全域：{cur}" if cur else "跟隨全域設定"
@@ -416,6 +457,15 @@ class AgentTeamExtrasMixin:
         for full, text in self._team_models():
             act = m_model.addAction(("✓ " if full == cur else "") + text)
             handlers[act] = (lambda f=full: self.set_agent_model(agent_id, f))
+
+        if team.peer_team(agent_id):   # 畫布團隊：使用者指定組長（優先於 ⭐ 主控）
+            lead, how = team.team_leader_info(agent_id)
+            if lead == agent_id and how == "使用者指定":
+                act = menu.addAction("👑 取消指定組長")
+                handlers[act] = lambda: (team.clear_designated_leader(agent_id), self.agent_canvas.refresh())
+            else:
+                act = menu.addAction(f"👑 設為這個團隊的組長（目前：{self._team_name_of(lead)}，{how}）")
+                handlers[act] = lambda: (team.designate_leader(agent_id), self.agent_canvas.refresh())
 
         others = [x for x in self.agent_slots if x != agent_id]
         if others:

@@ -291,6 +291,8 @@ class ScheduleManager:
         timeout = float(t.get("run_timeout_minutes") or 90) * 60
         if started < _PROCESS_START or now - started > timeout:
             reason = "程式在執行途中被關閉" if started < _PROCESS_START else "執行逾時沒有回報結果"
+            # 記下被回收的這一輪：之後 AI 才晚到的回報／收尾不能再記一次（會重複計次、蓋掉已排好的重試）
+            t["recovered_run"] = {"run_id": cur.get("run_id"), "at": now}
             self._finalize(t, "interrupted", reason, now)
             return True
         return False
@@ -332,6 +334,10 @@ class ScheduleManager:
     def _should_skip_missed(t: Dict[str, Any], scheduled: float, now: float) -> bool:
         if t.get("catch_up") != "skip" or t.get("one_shot") or t.get("force_once") or t.get("retry_count"):
             return False
+        # 程式開著只是忙碌在等（waiting）不算錯過，忙完要照跑。
+        # （電腦睡眠／休眠期間錯過的仍依設定跳過：筆電早上 7 點的排程不該在下午開蓋時才跑）
+        if t.get("status") == "waiting":
+            return False
         if t.get("cron"):
             grace = 10 * 60
         else:
@@ -362,6 +368,7 @@ class ScheduleManager:
             t["wait_reason"] = ""
             t["current_run"] = run
             t.pop("force_once", None)
+            t.pop("recovered_run", None)
             return dict(run)
         return self._mutate(sched_id, _apply)
 
@@ -383,6 +390,11 @@ class ScheduleManager:
             if t.get("status") == "running" and cur:
                 cur["reported"] = {"status": status, "summary": (summary or "").strip()[:500]}
                 out["pending"] = True
+            elif t.get("recovered_run"):
+                # 這一輪已經因逾時被記為中斷並排好下一步，AI 才晚到的回報不能再收尾一次
+                out["pending"] = False
+                out["ignored"] = True
+                out["note"] = "這一輪已因逾時被記為中斷，晚到的結果沒有重複記錄"
             else:
                 self._finalize(t, status, summary, time.time())
                 out["pending"] = False
@@ -396,7 +408,8 @@ class ScheduleManager:
         """這一輪 AI 回覆結束時呼叫：優先採用 AI 回報的結果，沒有回報才依回覆是否成功推定。"""
         def _apply(t):
             cur = t.get("current_run") or {}
-            if run_id and cur.get("run_id") and cur.get("run_id") != run_id:
+            # 指定了 run_id：只有「正在執行的正是這一輪」才收尾。已被回收（current_run 清空）或換了一輪都忽略
+            if run_id and (t.get("status") != "running" or cur.get("run_id") != run_id):
                 return {"ignored": True}
             reported = cur.get("reported") or {}
             if cancelled:
@@ -457,6 +470,11 @@ class ScheduleManager:
                 or (max_runs and int(t["run_count"]) >= int(max_runs))):
             t["enabled"] = False
             rec["next"] = "done"
+            return rec
+        if t.get("pending_event") and isinstance(t.get("event"), dict):
+            # 執行中又來了事件（已合併到 pending_event）：馬上再跑一輪處理，不能排到「等下一個事件」
+            t["next_run"] = now
+            rec["next"] = "scheduled"
             return rec
         nxt = _rec.next_run_ts(t, now)
         if nxt is None:

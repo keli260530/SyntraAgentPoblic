@@ -269,14 +269,20 @@ def _open_apps_folder(app_id: str) -> None:
     subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"], creationflags=_NO_WINDOW)
 
 
-def launch(target: str, registry: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """依序嘗試：檔案路徑 → shell:AppsFolder → 開始功能表名稱 → 登錄檔名稱 → 交給系統。"""
+def launch(target: str, registry: List[Dict[str, Any]], show_cmd: Optional[int] = None) -> Dict[str, Any]:
+    """依序嘗試：檔案路徑 → shell:AppsFolder → 開始功能表名稱 → 登錄檔名稱 → 交給系統。
+    show_cmd：交給程式的顯示方式（例如 SW_SHOWNOACTIVATE＝顯示但不搶焦點；程式不一定遵守）。"""
+    def startfile(path: str) -> None:
+        if show_cmd is None:
+            os.startfile(path)
+        else:
+            os.startfile(path, "open", "", None, show_cmd)
     target = (target or "").strip().strip('"')
     if not target:
         return {"ok": False, "error": "未指定要開啟的軟體名稱或路徑。"}
     try:
         if os.path.exists(target):
-            os.startfile(target)
+            startfile(target)
             return {"ok": True, "launched": target, "how": "檔案路徑"}
         if target.lower().startswith("shell:appsfolder\\"):
             _open_apps_folder(target.split("\\", 1)[1])
@@ -312,16 +318,16 @@ def launch(target: str, registry: List[Dict[str, Any]]) -> Dict[str, Any]:
                         "note": "已開啟本機安裝的版本"}
             exe = _usable_exe(lt)
             if exe:
-                os.startfile(exe)
+                startfile(exe)
                 remember_alias(target, item["name"])
                 return {"ok": True, "launched": item["name"], "how": "已安裝程式", "path": exe,
                         "note": "已開啟本機安裝的版本"}
             if lt.lower().endswith((".lnk", ".url")) and os.path.isfile(lt):
-                os.startfile(lt)
+                startfile(lt)
                 remember_alias(target, item["name"])
                 return {"ok": True, "launched": item["name"], "how": item.get("source") or "捷徑", "path": lt,
                         "note": "已開啟本機捷徑"}
-        os.startfile(target)  # 例如 notepad、calc 這類系統認得的名稱
+        startfile(target)  # 例如 notepad、calc 這類系統認得的名稱
         return {"ok": True, "launched": target, "how": "系統指令"}
     except Exception as e:
         hint = ""

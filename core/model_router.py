@@ -24,6 +24,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("model_router")
 
+import contextvars as _cv
+# 呼叫端放一個 dict 進來，call_llm 每試一個模型就寫進 "model"：
+# 模型卡住被逾時中止時，呼叫端才知道是哪一個卡住、讓它先冷卻，重試改用別家（不然重試又選到同一個卡住的模型）
+INFLIGHT_MODEL: "_cv.ContextVar[Optional[Dict[str, str]]]" = _cv.ContextVar("syntra_inflight_model", default=None)
+
 _MODEL_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9.]+")
 _PARAM_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)b$")
 
@@ -147,8 +152,10 @@ class ModelCapabilityIntrospector:
     ) -> CapabilityVector:
         raw = (model_id or "").strip().lower()
         # 移除 provider 前綴（如 ollama: / google/）只分析模型本體與家族
-        _, _, after_colon = raw.partition(":")
-        target = after_colon if after_colon and "/" in raw else raw
+        # 冒號前是服務商（ollama:qwen2.5:7b、openrouter:meta-llama/x:free）才去掉；
+        # 冒號後是 :free／:Q4_K_M 這類標籤就保留模型本體，不能把整個名字換成 "free"
+        head, _, after_colon = raw.partition(":")
+        target = after_colon if after_colon and "/" not in head and "." not in head else raw
         tokens = [t for t in _MODEL_TOKEN_SPLIT_RE.split(target) if t]
         tok_set = set(tokens)
 
@@ -382,7 +389,8 @@ class ModelRouter:
             from core import model_tier_book
             rated = model_tier_book.lookup(model_id)
             if rated:
-                vec.rated_strength = float(rated.get("strength"))
+                if rated.get("strength") is not None:   # 只有實測紀錄、還沒評分的模型沒有 strength
+                    vec.rated_strength = float(rated.get("strength"))
                 vec.is_chat = bool(rated.get("chat", vec.is_chat)) and vec.is_chat
                 sk = rated.get("skills")
                 if isinstance(sk, dict):
@@ -517,6 +525,7 @@ class ModelRouter:
         level: Optional[int] = None,
         category: str = "",
         max_candidates: int = 8,
+        soft_preferred: str = "",
     ) -> List[Dict[str, Any]]:
         """生成有序候選模型清單。
 
@@ -580,6 +589,14 @@ class ModelRouter:
         for c in cooling:
             c["routing_reason"] = f"⏳ 最近失敗、冷卻中 | {c['routing_reason']}"
         ordered = healthy + cooling
+        # 團隊分派的模型（core/team_roster）：排第一，但不鎖死——失敗照常換下一個候選
+        soft = (soft_preferred or "").strip()
+        if soft:
+            hit = next((c for c in ordered if c["item"]["full_id"] == soft), None)
+            if hit is not None and self.is_node_healthy(soft):
+                ordered.remove(hit)
+                hit["routing_reason"] = f"👥 團隊分派 | {hit['routing_reason']}"
+                ordered.insert(0, hit)
         return ordered[:max(1, int(max_candidates))] if max_candidates else ordered
 
     def log_routing_event(self, event: Dict[str, Any]) -> None:

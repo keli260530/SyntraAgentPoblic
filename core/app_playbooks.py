@@ -132,8 +132,11 @@ PLAYBOOKS: Dict[str, Dict[str, Any]] = {
         "aliases": ["microsoft word", "winword", "word 文件", "word檔"],
         "process": ["winword.exe"],
         "cli": "winword",
-        "tips": ["讀 .docx 內容用 `read_local_file`；開檔用 `open_file_in_app`（app=\"word\"）。"],
+        "tips": ["讀 .docx 內容用 `read_local_file`；改現有 .docx（取代文字、加／插入／拿掉段落）用 `edit_word_document`，"
+                 "不用先開 Word；產生新的 Word 檔用 `write_text_file`（.docx）。使用者要看時才用 `open_file_in_app`（app=\"word\"）。"],
         "tasks": [
+            {"id": "edit_doc", "title": "修改現有文件", "keywords": ["改成", "取代", "替換", "加一段", "最後面", "插入", "刪掉", "拿掉"],
+             "steps": ["`edit_word_document`：path=.docx 路徑，actions=[{\"replace\": 舊, \"with\": 新}] 或 [{\"append\": 內容}]（一步完成，不用開 Word）"]},
             {"id": "open_doc", "title": "開啟文件", "keywords": ["開啟", "打開", "docx"],
              "steps": ["`open_file_in_app`：path=.docx 路徑，app=\"word\""]},
             {"id": "new_doc_type", "title": "開新文件並輸入文字",
@@ -149,10 +152,11 @@ PLAYBOOKS: Dict[str, Dict[str, Any]] = {
         "aliases": ["excel", "試算表"],
         "process": ["excel.exe"],
         "cli": "excel",
-        "tips": ["產生簡單表格可先用 `write_text_file` 寫成 .csv，再 `open_file_in_app`（app=\"excel\"）開啟。"],
+        "tips": ["產生 Excel 檔直接用 `write_text_file` 寫 .xlsx（Markdown 表格＋```chart 區塊＝有格式、公式、原生圖表），不用開 Excel；"
+                 "使用者要看時才用 `open_file_in_app`（app=\"excel\"），之後還要改的檔案先不要開。"],
         "tasks": [
             {"id": "new_table", "title": "建立表格", "keywords": ["表格", "建立", "csv", "新增"],
-             "steps": ["`write_text_file`：path=.csv 路徑，content=逗號分隔內容", "`open_file_in_app`：app=\"excel\""]},
+             "steps": ["`write_text_file`：path=.xlsx 路徑，content=Markdown 表格（要圖表就加 ```chart 區塊）"]},
         ],
         "shortcuts": {"新活頁簿": "ctrl+n", "存檔": "ctrl+s", "另存新檔": "f12", "尋找": "ctrl+f"},
     },
@@ -161,7 +165,8 @@ PLAYBOOKS: Dict[str, Dict[str, Any]] = {
         "aliases": ["powerpoint", "ppt", "簡報"],
         "process": ["powerpnt.exe"],
         "cli": "powerpnt",
-        "tips": ["開檔用 `open_file_in_app`（app=\"powerpoint\"）。"],
+        "tips": ["做簡報直接用 `write_text_file` 寫 .pptx（Markdown，每個 # 標題或 --- 一頁），不用開 PowerPoint；"
+                 "使用者要看時才用 `open_file_in_app`（app=\"powerpoint\"）。"],
         "tasks": [],
         "shortcuts": {"新簡報": "ctrl+n", "新投影片": "ctrl+m", "開始放映": "f5", "存檔": "ctrl+s"},
     },

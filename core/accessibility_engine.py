@@ -14,6 +14,7 @@
 
 import logging
 import os
+import re
 import sys
 import time
 from collections import deque
@@ -249,15 +250,33 @@ class AccessibilityEngine:
         keep = dict(self._cached_nodes)
         keep_hwnd = self._last_hwnd
         lines: List[str] = []
+        serial = 0
         for h in new[:3]:
             try:
                 res = self.dump_window_tree(h, 6, 60)
             except Exception:
                 continue
             text = res[0] if isinstance(res, tuple) else str(res)
-            lines += [ln.strip() for ln in text.splitlines()
-                      if ln.strip().startswith("[#") and ("MenuItem" in ln or "Button" in ln or "CheckBox" in ln)]
-            keep.update(self._cached_nodes)
+            # 彈出視窗是另一個 hwnd，編號也從 #1 開始；直接併入會蓋掉主視窗同編號的元件（按 #3 變成按到選單第 3 項）。
+            # 所以改成 #m1、#m2… 這種不會和主視窗衝突的編號，畫面文字也一起換掉
+            remap: Dict[str, str] = {}
+            for old_id, node in list(self._cached_nodes.items()):
+                serial += 1
+                new_id = f"#m{serial}"
+                remap[old_id] = new_id
+                try:
+                    node.node_id = new_id
+                except Exception:
+                    pass
+                keep[new_id] = node
+            for ln in text.splitlines():
+                s = ln.strip()
+                if not (s.startswith("[#") and ("MenuItem" in s or "Button" in s or "CheckBox" in s)):
+                    continue
+                m = re.match(r"\[(#\d+)\]", s)
+                if m and m.group(1) in remap:
+                    s = "[" + remap[m.group(1)] + "]" + s[m.end():]
+                lines.append(s)
         self._cached_nodes = keep          # 主視窗的元件編號照樣可用
         self._last_hwnd = keep_hwnd
         return "\n".join(lines[:40])
@@ -375,8 +394,14 @@ class AccessibilityEngine:
             try:
                 cx, cy = node.center_point
                 pt_ctrl = auto.ControlFromPoint(cx, cy)
+                # 舊座標上現在的元件：名稱或類型要對得上才用，版面重排後那裡可能是完全不同的按鈕（例如「刪除」）
                 if self._is_control_alive(pt_ctrl):
-                    best_ctrl = pt_ctrl
+                    pt_name = str(getattr(pt_ctrl, "Name", "") or "").strip().lower()
+                    pt_type = str(getattr(pt_ctrl, "ControlTypeName", "") or "").replace("Control", "")
+                    want_n = str(node.name or "").strip().lower()
+                    want_t = str(node.control_type or "").replace("Control", "")
+                    if (want_n and pt_name == want_n) or (not want_n and want_t and pt_type == want_t):
+                        best_ctrl = pt_ctrl
             except Exception:
                 pass
 
@@ -968,8 +993,8 @@ class AccessibilityEngine:
     def _find_node_by_id_or_name(self, query: str) -> Optional[AccessibilityNode]:
         """按 ID (如 #1) 或名稱查找快取的無障礙節點"""
         clean = (query or "").strip()
-        if not clean.startswith("#") and clean.isdigit():
-            clean = f"#{clean}"
+        if not clean.startswith("#") and (clean.isdigit() or re.fullmatch(r"m\d+", clean)):
+            clean = f"#{clean}"   # 模型有時省略 #（3、m2）
 
         if clean in self._cached_nodes:
             return self._cached_nodes[clean]

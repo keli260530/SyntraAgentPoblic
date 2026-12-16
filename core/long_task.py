@@ -23,6 +23,8 @@ TOOL_SPEC: Dict[str, Any] = {
                    "呼叫後這一輪不會因為一段時間沒動靜就被系統自動中止，系統會定期向使用者回報還在處理；使用者仍可隨時按停止。",
     "parameters": {"type": "object", "properties": {
         "reason": {"type": "string", "description": "要做什麼、為什麼會很久（給使用者看）"},
+        "kind": {"type": "string", "enum": ["image", "video", "audio", "other"],
+                 "description": "工作種類：image＝產生／處理圖片、video＝影片，其他填 audio／other"},
         "expected_minutes": {"type": "number", "description": "大約需要幾分鐘（不確定可不填）"}},
         "required": ["reason"]},
 }

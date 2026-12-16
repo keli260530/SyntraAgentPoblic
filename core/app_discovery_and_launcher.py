@@ -768,6 +768,15 @@ def _is_dnd_background_only(desktop_ctrl: Any) -> bool:
     try:
         state = cg.evaluate_state()
         if isinstance(state, dict):
+            # 使用者剛在「需要用到畫面」詢問選了「現在直接做」：那一下點擊本身就是真人輸入，
+            # 會讓接下來幾秒被判成「正在操作」；這不是忙碌，要尊重他的選擇用前景做（免打擾／遊戲／影片照樣背景）
+            if state.get("mode") == "HOMEWORK_ACTIVE":
+                try:
+                    from core.screen_yield import screen_yield as _sy
+                    if _sy.session_choice() == "now":
+                        return False
+                except Exception:
+                    pass
             if "can_use_foreground" in state and not state["can_use_foreground"]:
                 return True
             if state.get("mode") in ("MANUAL_DND", "GAMING", "VIDEO", "HOMEWORK_ACTIVE"):

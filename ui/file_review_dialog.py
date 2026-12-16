@@ -18,10 +18,25 @@ from PyQt5.QtWidgets import (QCheckBox, QDialog, QFileIconProvider, QHBoxLayout,
                              QToolButton, QVBoxLayout, QWidget)
 
 
+# 用預設程式直接開啟也安全的「內容」檔（白名單）。不在名單上的（.exe、.hta、.lnk、.url、.reg、.py、.jar…）
+# 一律只在檔案總管中選取，絕不用 os.startfile 開啟，因為那等於直接執行。
+SAFE_PREVIEW_EXTS = frozenset({
+    ".txt", ".md", ".log", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".toml",
+    ".pdf", ".rtf", ".doc", ".docx", ".odt", ".xls", ".xlsx", ".ods", ".ppt", ".pptx", ".odp",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico", ".svg", ".heic",
+    ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".webm",
+    ".zip", ".7z", ".rar",
+})
+
+
+def is_safe_to_open(path: str) -> bool:
+    return os.path.splitext(str(path or ""))[1].lower() in SAFE_PREVIEW_EXTS
+
+
 def open_for_preview(path: str, runnable: bool = False) -> None:
-    """開啟檔案預覽；可執行的檔案（安裝包、腳本）絕不執行，只在檔案總管中選取它。"""
+    """開啟檔案預覽；只有白名單內的內容檔才用預設程式開，其他（可執行檔、腳本、捷徑…）只在檔案總管中選取。"""
     try:
-        if runnable or not os.path.isfile(path):
+        if runnable or not os.path.isfile(path) or not is_safe_to_open(path):
             subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
         else:
             os.startfile(path)  # 用使用者預設的程式開啟（圖片、PDF、Word…）

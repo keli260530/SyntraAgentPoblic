@@ -9,7 +9,7 @@ using System.Text;
 
 [assembly: AssemblyTitle("Syntra 星樞 Windows 獨立安裝程式")]
 [assembly: AssemblyProduct("Syntra Agent")]
-[assembly: AssemblyVersion("2.5.0.0")]
+[assembly: AssemblyVersion("1.0.0.0")]
 
 internal static class StandaloneInstaller
 {
@@ -19,7 +19,7 @@ internal static class StandaloneInstaller
         Console.Title = "Syntra 星樞 Windows 獨立安裝程式 (Pure Core)";
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.WriteLine("==================================================");
-        Console.WriteLine("   Syntra Agent v2.5.0 繁體中文純淨安裝引導");
+        Console.WriteLine("   Syntra Agent V1.000 繁體中文純淨安裝引導");
         Console.WriteLine("==================================================");
         Console.ResetColor();
 

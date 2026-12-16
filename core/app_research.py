@@ -185,15 +185,44 @@ async def read_help(brain, app: str, topic: str = "", permission=None) -> Dict[s
 
 
 # ---------------------------------------------------------------- 上網查
+_QUERY_NOISE_RE = re.compile(
+    r"我是[^，,。；;]{0,8}[，,]?|幫我|請你|請|麻煩|不用問我|直接做|直接幫我|謝謝|可以嗎|好嗎|一下|"
+    r"「[^」]*[\\/][^」]*」|\S*[A-Za-z]:\\\S*|https?://\S+|"   # 路徑、網址
+    r"[^，,。；;]*\d[^，,。；;]*", re.IGNORECASE)               # 帶數字的資料（成績、日期、金額）
+
+
+def short_task(task: str, limit: int = 24) -> str:
+    """把 AI 傳來的任務（常常是整段使用者需求，含資料和路徑）縮成搜尋引擎用的幾個關鍵詞。
+    搜尋框要的是「名詞＋動詞」：例如「成績單 RANK 名次 公式」，不是整段話。"""
+    t = re.sub(r"\s+", " ", task or "").strip()
+    if len(t) <= limit and not re.search(r"\d{2,}|[\\/]", t):
+        return t
+    # 先取第一句（後面通常是資料細節）
+    first = re.split(r"[。！!？?\n]", t)[0]
+    first = _QUERY_NOISE_RE.sub(" ", first)
+    words = [w for w in re.split(r"[\s，,、：:；;（）()「」『』\"'“”]+", first) if len(w) >= 2]
+    out, n = [], 0
+    for w in words:
+        if w in out:
+            continue
+        if n + len(w) > limit and out:
+            break
+        out.append(w[:limit])
+        n += len(w) + 1
+    return " ".join(out) or t[:limit]
+
+
 def build_queries(app: str, task: str) -> List[str]:
+    """搜尋字串要短、像人會打的關鍵字；不用 site: 等語法（會直接顯示在使用者瀏覽器的搜尋框，
+    很多搜尋層也不支援）——官方說明網站改由 rank_urls 排在前面。"""
     key = app_knowledge.app_key(app)
     name = (app_playbooks.PLAYBOOKS.get(key) or {}).get("name", app)
-    task = re.sub(r"\s+", " ", task or "").strip()
-    qs = []
-    site = DOCS_SITES.get(key)
-    if site:
-        qs.append(f"site:{site} {name} {task}")
-    qs.append(f"{name} {task} 教學 步驟")
+    for n in {name, app, key}:   # 任務裡又寫了一次軟體名稱就拿掉（「Excel 做成績單 Excel」）
+        if n and len(n) >= 2:
+            task = re.sub(rf"(?i)(?<![A-Za-z]){re.escape(n.split()[-1])}(?![A-Za-z])", " ", task or "")
+    task = short_task(task)
+    qs = [f"{name} {task}".strip()]
+    qs.append(f"{name} {task} 教學".strip())
     return qs
 
 

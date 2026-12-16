@@ -159,6 +159,9 @@ def classify_sync(prompt: str) -> Tuple[Optional[str], float]:
     need = _MARGIN_SECURITY if res.top_label == "SECURITY" else _MARGIN_GENERAL
     if res.margin < need:
         return None, res.margin
+    # 沒有神經嵌入、只靠子詞元備援時判斷比較粗：不自動走資安掃描（規劃端的約定是「嵌入不可用 → 一般任務」）
+    if res.top_label == "SECURITY" and "subword" in str(getattr(res, "backend_used", "") or "").lower():
+        return None, res.margin
     return res.top_label, res.margin
 
 

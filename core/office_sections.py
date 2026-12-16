@@ -193,11 +193,24 @@ def _rows_of(text: str) -> List[List[str]]:
         text = _orender.to_tsv(text)
     lines = [ln for ln in (text or "").replace("\r\n", "\n").split("\n")]
     body = [ln for ln in lines if ln.strip()]
-    if body and "\t" not in text and all(ln.strip().startswith("|") and ln.strip().endswith("|") and
-                                         ln.strip().count("|") >= 3 for ln in body):
-        # 沒有分隔列的管線格式（例如只寫一列「| 合計 | 13220 |」）：每個 | 之間是一格，分隔列（---）略過
-        return [[_orender.strip_inline(c.strip()) for c in ln.strip()[1:-1].split("|")]
-                for ln in body if not re.fullmatch(r"[\s|:\-]+", ln)]
+    if body and "\t" not in text:
+        # 沒有分隔列的管線格式：「| 合計 | 13220 |」或省略外框的「SO-1003 | 光華 | 5200」。
+        # 每個 | 之間是一格，分隔列（---）略過；省略外框時每列格數要一致才當表格，避免誤拆一般文字。
+        def _pipe_cells(ln: str) -> List[str]:
+            s = ln.strip()
+            if s.startswith("|"):
+                s = s[1:]
+            if s.endswith("|"):
+                s = s[:-1]
+            return [_orender.strip_inline(c.strip()) for c in s.split("|")]
+
+        data = [ln for ln in body if not re.fullmatch(r"[\s|:\-]+", ln)]
+        framed = all(ln.strip().startswith("|") and ln.strip().endswith("|") and
+                     ln.strip().count("|") >= 3 for ln in body)
+        widths = {len(_pipe_cells(ln)) for ln in data}
+        bare = bool(data) and all("|" in ln for ln in data) and len(widths) == 1 and min(widths) >= 2
+        if framed or bare:
+            return [_pipe_cells(ln) for ln in data]
     rows = [ln.split("\t") for ln in lines]
     while rows and not any(c.strip() for c in rows[-1]):
         rows.pop()

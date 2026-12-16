@@ -94,6 +94,43 @@ class DesktopController:
         self.mouse = MouseController()
         self.keyboard = KeyboardController()
         self.accessibility: AccessibilityEngine = accessibility_engine
+        self.last_yield_choice = ""
+        if os.environ.get("SYNTRA_INPUT_MONITOR", "1") != "0":
+            try:   # 常駐真人輸入監看：只認使用者親手的鍵盤滑鼠，Syntra 自己的模擬點擊不算「使用者在用」
+                from core.test_session_guard import PhysicalInputMonitor
+                PhysicalInputMonitor.shared().start()
+                from core.input_firewall import install_blockable_cursor_moves
+                install_blockable_cursor_moves()   # 游標移動也走得過輸入防火牆，使用者一碰就擋
+            except Exception:
+                pass
+        try:
+            from core.screen_yield import screen_yield
+            screen_yield.bind(getattr(context_guard, "settings_manager", None))
+        except Exception:
+            pass
+
+    @staticmethod
+    def user_touched_since(t0: float) -> bool:
+        """從 t0（time.monotonic()）之後，使用者有沒有親手碰過鍵盤滑鼠。沒有監看時一律回 False。"""
+        try:
+            from core.test_session_guard import PhysicalInputMonitor
+            m = PhysicalInputMonitor._inst
+            if m is None or not m.running:
+                return False
+            lp = m.last_physical
+            return bool(lp) and lp >= t0
+        except Exception:
+            return False
+
+    @staticmethod
+    def interrupted_result(what: str) -> Dict[str, Any]:
+        return {
+            "ok": False,
+            "interrupted_by_user": True,
+            "message": (f"{what}途中使用者動了鍵盤或滑鼠，為了不跟使用者搶，已立刻停下（剩下的步驟沒有做）。"
+                        "請改用不佔畫面的方式繼續（ui_invoke／ui_type、讀寫檔案、ghost_* 背景桌面），"
+                        "或稍後使用者離開電腦再做。"),
+        }
 
     def kill_running_commands(self) -> int:
         """緊急停止：終止所有正在執行的背景指令及其子行程，回傳終止數量。"""
@@ -516,25 +553,61 @@ class DesktopController:
         img.convert("RGB").save(buf, format="JPEG", quality=quality)
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
-    async def wait_for_safe_foreground_slot(self, max_wait_seconds: float = 15.0) -> Tuple[bool, str]:
+    async def wait_for_safe_foreground_slot(self, max_wait_seconds: float = 15.0, action: str = "") -> Tuple[bool, str]:
         """
         等待可以安全使用前景滑鼠/鍵盤的時機：
         - 若在打遊戲或看影片：立即回傳 False（絕不搶畫面，改由背景或 Discord 通知）
-        - 若正在寫功課 / 移動滑鼠：最多等待 max_wait_seconds 直到使用者停手閒置
+        - 若正在寫功課 / 移動滑鼠：先等 max_wait_seconds；使用者還在用 → 依使用者選擇
+          （core/screen_yield：改在背景桌面做／等他離開／他暫時讓出電腦現在做；沒選過就問一次）
         """
         deadline = time.time() + max_wait_seconds
-        while time.time() < deadline:
+        while True:
             if self.security_guard.emergency_stop_triggered:
                 return False, "緊急停止開關 (Kill Switch) 已啟動，已中止所有桌面操作。"
             can_use, reason, state = self.context_guard.can_take_foreground_control()
             if can_use:
-                return True, "OK"
+                return await self._granted("OK")
             if state["mode"] in ("GAMING", "VIDEO", "MANUAL_DND"):
                 return False, reason
+            if time.time() >= deadline:
+                break
             await asyncio.sleep(0.8)
 
-        _, reason, _ = self.context_guard.can_take_foreground_control()
-        return False, reason
+        from core.screen_yield import GHOST_GUIDE, WAIT_GUIDE, screen_yield, wait_max
+        choice = await screen_yield.decide(action or "操作畫面（移動滑鼠、點擊或打字）")
+        self.last_yield_choice = choice
+        if choice == "now":
+            return await self._granted("使用者同意暫時讓出電腦，現在直接操作")
+        if choice == "ghost":
+            return False, GHOST_GUIDE
+        end = time.time() + wait_max()
+        while time.time() < end:
+            if self.security_guard.emergency_stop_triggered:
+                return False, "緊急停止開關 (Kill Switch) 已啟動，已中止所有桌面操作。"
+            can_use, reason, state = self.context_guard.can_take_foreground_control()
+            if can_use:
+                return await self._granted("OK")
+            if state["mode"] in ("GAMING", "VIDEO", "MANUAL_DND"):
+                return False, reason
+            await asyncio.sleep(2.0)
+        return False, WAIT_GUIDE
+
+    @staticmethod
+    async def _granted(msg: str) -> Tuple[bool, str]:
+        """可以用畫面了：輸入防火牆上膛——從這一刻起使用者一碰滑鼠鍵盤，AI 的模擬輸入在 Windows 層就被擋下。
+        新徵用畫面時螢幕四邊會亮起彩虹邊框（ui/takeover_glow.py），先等它亮起來再動手；
+        等的這段時間使用者若碰了滑鼠鍵盤，就不動手。"""
+        try:
+            from core import input_firewall
+            lead = input_firewall.lead_seconds(input_firewall.arm())
+            if lead:
+                await asyncio.sleep(lead)
+                if input_firewall.tripped():
+                    return False, ("使用者在畫面徵用提示亮起時動了滑鼠或鍵盤，所以沒有動手。"
+                                   "請改用不佔畫面的方式（ui_invoke／ui_type、讀寫檔案、ghost_* 背景桌面），或稍後再做。")
+        except Exception:
+            pass
+        return True, msg
 
     def _safe_mouse_position(self) -> Tuple[int, int]:
         """跨電腦／無頭／鎖定桌面安全讀取滑鼠座標（強制執行緒 Per-Monitor V2 真實像素座標系）。"""
@@ -571,9 +644,10 @@ class DesktopController:
             ctrl2_y = start_y + (target_y - start_y) * 0.7 + random.uniform(-15, 15)
 
             sleep_per_step = max(0.004, duration / steps)
+            from core import input_firewall
             for i in range(1, steps + 1):
-                if self.security_guard.emergency_stop_triggered:
-                    break
+                if self.security_guard.emergency_stop_triggered or input_firewall.tripped():
+                    break   # 使用者接手了：游標交還給他，不再移動
                 t = i / float(steps)
                 # Ease-in-out
                 t_smooth = t * t * (3.0 - 2.0 * t)
@@ -625,7 +699,9 @@ class DesktopController:
             if not approved:
                 return {"ok": False, "blocked_by_security": True, "message": msg}
 
-        ok_slot, slot_reason = await self.wait_for_safe_foreground_slot(max_wait_seconds=2.5)
+        ok_slot, slot_reason = await self.wait_for_safe_foreground_slot(
+            max_wait_seconds=2.5, action=f"點擊「{target_label or f'({x}, {y})'}」")
+        t_slot = time.monotonic()
         if not ok_slot:
             return {
                 "ok": False,
@@ -679,6 +755,8 @@ class DesktopController:
 
         eff_label = target_label or grounded.control_name or grounded.control_type
         await asyncio.to_thread(self.move_mouse_humanlike, gx, gy, 0.32, eff_label)
+        if self.user_touched_since(t_slot):   # 移動途中使用者抓了滑鼠：不點，讓給使用者
+            return self.interrupted_result("點擊")
         btn = Button.right if button == "right" else Button.left
         self.mouse.click(btn, 2 if double else 1)
         agent_cursor.emit_click(gx, gy, button=button, double=double, label=eff_label)
@@ -743,7 +821,8 @@ class DesktopController:
                     "background_execution_guide": "請改用 ui_type、write_text_file、office_write_section 或 ghost_type 在背景寫入，不要佔用使用者畫面。",
                 }
         else:
-            ok_slot, slot_reason = await self.wait_for_safe_foreground_slot(max_wait_seconds=2.5)
+            ok_slot, slot_reason = await self.wait_for_safe_foreground_slot(
+                max_wait_seconds=2.5, action=f"在「{target_label or '視窗'}」打字")
             if not ok_slot:
                 return {
                     "ok": False,
@@ -752,6 +831,7 @@ class DesktopController:
                     "background_execution_guide": "請改用 ui_type、write_text_file、office_write_section 或 ghost_type 在背景寫入，不要佔用使用者畫面。",
                 }
 
+        t_slot = time.monotonic()
         # 貼上前最後一刻的檢查（例如：前景是不是還是目標視窗）；回傳 False 就不貼
         if pre_paste is not None and not await asyncio.to_thread(pre_paste):
             return {"ok": False, "wrong_foreground": True,
@@ -763,7 +843,11 @@ class DesktopController:
         before_snap = await asyncio.to_thread(post_verifier.capture_snapshot, True)
         cur_x, cur_y = self._safe_mouse_position()
         agent_cursor.emit_type(cur_x, cur_y, label=target_label or text[:18])
+        if self.user_touched_since(t_slot):   # 準備期間使用者回來了：不打字，免得打進使用者的視窗
+            return self.interrupted_result("打字")
         await asyncio.to_thread(self._paste_text_preserving_clipboard, text)
+        if press_enter and self.user_touched_since(t_slot):
+            return self.interrupted_result("按 Enter")
         if press_enter:
             await asyncio.sleep(0.12)
             self.keyboard.press(Key.enter)
@@ -958,7 +1042,8 @@ class DesktopController:
                 if acc is not None and acc.is_available() and hwnd > 0:
                     await asyncio.to_thread(acc.dump_window_tree, hwnd, 6, 80, "input|chat|prompt|訊息|輸入|詢問|ask")
                     for eid, node in list((getattr(acc, "_cached_nodes", None) or {}).items()):
-                        if getattr(node, "control_type", "") in ("EditControl", "DocumentControl"):
+                        # dump 出來的 control_type 已去掉 "Control" 字尾（"Edit"／"Document"），兩種寫法都要認
+                        if str(getattr(node, "control_type", "") or "").replace("Control", "") in ("Edit", "Document"):
                             bg_res = await asyncio.to_thread(acc.set_element_value_by_id, eid, feedback_text)
                             if bg_res.get("ok"):
                                 return {"ok": True, "hwnd": hwnd, "sent_chars": len(feedback_text), "background_mode": True}
@@ -976,13 +1061,17 @@ class DesktopController:
                 }
 
         try:
+            from core import input_firewall
+            if input_firewall.tripped():
+                return self.interrupted_result("輸入文字")
             prev_hwnd = win32gui.GetForegroundWindow()
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
                 time.sleep(0.2)
 
             try:
-                win32gui.SetForegroundWindow(hwnd)
+                if input_firewall.may_take_focus():
+                    win32gui.SetForegroundWindow(hwnd)
             except Exception:
                 pass
             time.sleep(0.2)
@@ -999,7 +1088,7 @@ class DesktopController:
                 self.keyboard.release(Key.enter)
 
             # 若使用者原本在其他視窗且非目標視窗，貼完後溫和切回原視窗
-            if prev_hwnd and prev_hwnd != hwnd and win32gui.IsWindow(prev_hwnd):
+            if prev_hwnd and prev_hwnd != hwnd and win32gui.IsWindow(prev_hwnd) and input_firewall.may_take_focus():
                 time.sleep(0.2)
                 try:
                     win32gui.SetForegroundWindow(prev_hwnd)
@@ -1389,14 +1478,94 @@ class DesktopController:
             pass
         return None
 
-    def launch_application(self, target: str) -> Dict[str, Any]:
+    async def screen_gate_for_launch(self, target: str) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """開軟體前：使用者正在用電腦 → 依使用者選擇（背景桌面／等他離開／現在做）。
+        回傳 (要直接回給 AI 的結果或 None, 是否要在後面開、不搶焦點)。"""
+        if self._can_use_foreground_now():
+            return None, False
+        if self.hard_block_reason():          # 遊戲／影片／免打擾：不問，直接在後面開
+            return None, True
+        if self.try_reuse_existing_window(target) is not None:   # 已經開著：重用時本來就不彈出
+            return None, False
+        from core.screen_yield import GHOST_GUIDE, screen_yield, wait_max
+        choice = await screen_yield.decide(f"開啟「{target}」", app=target)
+        self.last_yield_choice = choice
+        if choice == "now":
+            return None, False
+        if choice == "ghost":
+            return {"ok": False, "use_ghost": True, "deferred_by_dnd": True,
+                    "message": GHOST_GUIDE + f"（這次要開的是「{target}」：請改呼叫 ghost_launch_app）"}, False
+        end = time.time() + wait_max()
+        while time.time() < end:
+            if self.security_guard.emergency_stop_triggered:
+                return {"ok": False, "message": "緊急停止開關已啟動，已中止所有桌面操作。"}, False
+            if self._can_use_foreground_now():
+                return None, False
+            await asyncio.sleep(2.0)
+        return None, True   # 等不到：還是開，但在後面開、不跳到使用者面前
+
+    def launch_application(self, target: str, keep_behind: Optional[bool] = None) -> Dict[str, Any]:
         """
         真正開啟/啟動指定的應用程式（純執行機制）。接受完整 exe 路徑或系統認得的軟體名稱。
         【優先重用既有視窗】若該軟體已經在桌面上（含最小化在工作列），直接還原／定位既有視窗。
+        keep_behind：使用者正在用電腦時，新視窗在後面開、不搶走使用者的焦點（None＝依現況自動判斷）。
         """
         reused = self.try_reuse_existing_window(target)
         if reused is not None:
             return reused
         # 依序找：檔案路徑 → 開始功能表／Store App（例如 Claude 桌面版）→ 已安裝程式 → 系統指令
         from core import app_launcher
-        return app_launcher.launch(target, self._registry_software())
+        if keep_behind is None:
+            keep_behind = not self._can_use_foreground_now()
+        if not keep_behind:
+            return app_launcher.launch(target, self._registry_software())
+        prev_fg = win32gui.GetForegroundWindow()
+        before = self._visible_top_windows()
+        res = app_launcher.launch(target, self._registry_software(), show_cmd=win32con.SW_SHOWNOACTIVATE)
+        if res.get("ok"):
+            res.update(self.keep_new_windows_behind(prev_fg, before))
+        return res
+
+    @staticmethod
+    def _visible_top_windows() -> set:
+        out: set = set()
+
+        def cb(h, _):
+            try:
+                if win32gui.IsWindowVisible(h):
+                    out.add(h)
+            except Exception:
+                pass
+            return True
+        win32gui.EnumWindows(cb, None)
+        return out
+
+    @classmethod
+    def keep_new_windows_behind(cls, prev_fg: int, before: set, watch_seconds: float = 8.0) -> Dict[str, Any]:
+        """新開的程式若搶到前景：先縮小（Windows 會把焦點還給下一個視窗，也就是使用者原本在用的），
+        再不啟動地還原、放到最底層——使用者繼續用他的視窗，新程式在後面待命。"""
+        pushed = 0
+        end = time.time() + watch_seconds
+        while time.time() < end:
+            time.sleep(0.25)
+            try:
+                fg = win32gui.GetForegroundWindow()
+                if not fg or fg == prev_fg or fg in before or not prev_fg or not win32gui.IsWindow(prev_fg):
+                    continue
+                win32gui.ShowWindow(fg, win32con.SW_MINIMIZE)
+                time.sleep(0.15)
+                win32gui.ShowWindow(fg, win32con.SW_SHOWNOACTIVATE)
+                win32gui.SetWindowPos(fg, win32con.HWND_BOTTOM, 0, 0, 0, 0,
+                                      win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
+                before.add(fg)
+                pushed += 1
+            except Exception:
+                continue
+        back = False
+        try:
+            back = win32gui.GetForegroundWindow() == prev_fg
+        except Exception:
+            pass
+        return {"kept_in_background": True, "pushed_behind": pushed, "user_focus_kept": back,
+                "note": ("使用者正在用電腦，已在後面開啟、沒有搶走使用者的焦點。請用 inspect_accessibility_tree／"
+                         "ui_invoke／ui_type 在背景操作這個視窗，需要滑鼠點擊的步驟等使用者離開再做。")}

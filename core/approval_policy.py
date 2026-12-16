@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -37,7 +38,7 @@ PRECEDENT_TTL_SEC = 30 * 24 * 3600
 
 # ── 風險分級 ───────────────────────────────────────────────────────────────
 _CRITICAL_TOOLS = frozenset({
-    "fill_credential", "list_credentials", "gmail_send_message", "dispatch_ai_coding_prompt", "send_ide_feedback",
+    "fill_credential", "list_credentials", "get_profile_info", "gmail_send_message", "dispatch_ai_coding_prompt", "send_ide_feedback",
     "install_skill", "configure_api_provider", "add_domain_whitelist", "delete_schedule",
     "kill_threat_process", "block_malicious_ip", "threat_hunter_annihilate", "counter_strike_retaliate",
     "execute_os_cpr", "lock_file_anti_tamper", "unlock_file_anti_tamper", "self_heal_files",
@@ -108,7 +109,7 @@ def classify(payload: Dict[str, Any], caller_risk: str = "") -> Tuple[str, str]:
         return (CRITICAL if _SEND_RE.search(name) else HIGH), "MCP 工具可能修改檔案或外部資料"
     if tool == "manage_files":
         return (CRITICAL, "刪除檔案（進資源回收筒）") if args.get("action") == "delete" else (MEDIUM, "建立資料夾／搬移／改名／複製檔案")
-    if tool == "write_text_file" or tool == "office_write_section":
+    if tool in ("write_text_file", "office_write_section", "edit_word_document"):
         return MEDIUM, "寫入檔案"
     if tool in ("fetch_url", "web_fetch", "browser_navigate"):
         return LOW, "讀取網頁"
@@ -153,21 +154,33 @@ def signature(payload: Dict[str, Any]) -> Optional[str]:
         if not repo:
             return None
         extra = f"|{args.get('remote') or ''}|{args.get('branch') or ''}" if tool == "git_push" else ""
+        if tool == "git_commit":   # 提交的範圍不同（全部 vs 指定檔案）就不是同一件事
+            paths = sorted(str(p).strip().lower() for p in (args.get("paths") or []))
+            extra = f"|all={bool(args.get('stage_all'))}|" + ",".join(paths)[:300]
         return f"{tool}|{repo}{extra}"
+    if tool == "mcp_tool":   # 同一個 MCP 子工具＋同樣的參數（參數裡有網址也不能只看主機）
+        name = str((payload or {}).get("tool") or "")
+        return f"mcp|{name}|" + json.dumps(args.get("args") or args, ensure_ascii=False, sort_keys=True)[:300]
     url = str(args.get("url") or (payload or {}).get("url") or "")
     if url:
         h = _host(url)
-        return f"{tool}|host:{h}" if h else None
+        if not h:
+            return None
+        if classify(payload)[0] == LOW:   # 只讀網頁：同一個網站就算同一件事
+            return f"{tool}|host:{h}"
+        # 其他帶網址的動作：網址之外的參數（要送出的內容等）也要一樣
+        rest = {k: v for k, v in args.items() if k != "url"}
+        return f"{tool}|host:{h}|" + json.dumps(rest, ensure_ascii=False, sort_keys=True, default=str)[:300]
     parts = []
     for k in _TARGET_KEYS:
         v = args.get(k)
         if v not in (None, "", [], {}):
             parts.append(f"{k}={str(v).strip().lower()[:160]}")
+    # 打字類動作：要打的內容不同就不是同一件事（只比對目標名稱，任何文字都會被自動核准）
+    if parts and isinstance(args.get("text"), str) and args.get("text"):
+        parts.append("text#" + hashlib.sha256(args["text"].encode("utf-8")).hexdigest()[:16])
     if tool == "run_skill_script":
         return f"{tool}|" + ";".join(parts) if parts else None
-    if tool == "mcp_tool":
-        name = str((payload or {}).get("tool") or "")
-        return f"mcp|{name}|" + json.dumps(args.get("args") or args, ensure_ascii=False, sort_keys=True)[:300]
     if parts:
         return f"{tool}|" + ";".join(parts)
     # 認不出對象：只有低風險（只讀）的工具可以整個工具算同一件事，其餘不累積前例
