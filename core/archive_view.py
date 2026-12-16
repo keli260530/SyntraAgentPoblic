@@ -38,10 +38,25 @@ def split_archive_path(path: str) -> Optional[Tuple[Path, str]]:
     return zp, inner
 
 
+def _codepage(oem: bool = False) -> str:
+    """這台電腦的 ANSI（檔案內容）或 OEM（舊 zip 檔名）字碼頁，例如 cp950、cp932、cp1252。"""
+    try:
+        import ctypes
+        n = ctypes.windll.kernel32.GetOEMCP() if oem else ctypes.windll.kernel32.GetACP()
+        return f"cp{n}" if n and n != 65001 else ""
+    except Exception:
+        return ""
+
+
 def _decode(raw: bytes) -> Optional[str]:
     if b"\x00" in raw[:4096] and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return None
-    for enc in ("utf-8-sig", "utf-16", "cp950", "latin-1"):
+    encs = ["utf-8-sig", "utf-16"]
+    acp = _codepage()
+    if acp:
+        encs.append(acp)   # 舊檔案多半是這台電腦的系統編碼（不寫死繁中）
+    encs += [e for e in ("cp950", "latin-1") if e not in encs]
+    for enc in encs:
         try:
             if enc == "utf-16" and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
                 continue
@@ -53,11 +68,16 @@ def _decode(raw: bytes) -> Optional[str]:
 
 def _member_name(info: zipfile.ZipInfo) -> str:
     name = info.filename
-    if not (info.flag_bits & 0x800):   # 沒標 UTF-8 的中文檔名多半是 cp950
+    if not (info.flag_bits & 0x800):   # 沒標 UTF-8 的檔名是建立者電腦的 OEM 字碼頁（Windows 檔案總管的做法）
         try:
-            name = name.encode("cp437").decode("cp950")
+            raw = name.encode("cp437")
         except Exception:
-            pass
+            return name
+        for enc in [e for e in (_codepage(oem=True), "cp950") if e]:
+            try:
+                return raw.decode(enc)
+            except (UnicodeDecodeError, LookupError):
+                continue
     return name
 
 

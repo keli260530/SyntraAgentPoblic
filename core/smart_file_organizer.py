@@ -590,16 +590,27 @@ async def apply_organization(brain, target: str, groups: List[Dict[str, Any]]) -
         return {"ok": False, "error": blocked}
     plan: List[Tuple[Path, Path, str]] = []
     missing_all: List[str] = []
+    planned_dst: set = set()   # 這一批已經排定的目的地（不分大小寫，Windows 檔名不分大小寫）
+    planned_src: set = set()
+
+    def _free_dst(base_dir: Path, f: Path) -> Path:
+        cand = base_dir / f.name
+        n = 1
+        while cand.exists() or str(cand).lower() in planned_dst:
+            cand = base_dir / f"{f.stem} ({n}){f.suffix}"
+            n += 1
+        return cand
+
     for g in groups or []:
         sub = safe_folder_name(str(g.get("folder") or ""))
         files, missing = _resolve_files(folder, [str(x) for x in (g.get("files") or [])])
         missing_all += missing
         for f in files:
-            if f.parent == folder / sub:
+            if f.parent == folder / sub or str(f).lower() in planned_src:
                 continue
-            dst = folder / sub / f.name
-            if dst.exists():
-                dst = folder / sub / f"{f.stem}_{int(time.time())}{f.suffix}"
+            dst = _free_dst(folder / sub, f)
+            planned_dst.add(str(dst).lower())
+            planned_src.add(str(f).lower())
             plan.append((f, dst, sub))
     if not plan:
         return {"ok": False, "error": "沒有可以搬移的檔案（請先用 scan_files_for_organize 掃描，再用掃描結果的 id）",
@@ -622,6 +633,8 @@ async def apply_organization(brain, target: str, groups: List[Dict[str, Any]]) -
     for src, dst, sub in plan:
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():   # 批准期間有人放了同名檔：換個名字，絕不覆蓋
+                dst = _free_dst(dst.parent, src)
             shutil.move(str(src), str(dst))
             moved.append({"src": str(src), "dst": str(dst), "category": sub, "name": src.name})
         except Exception:

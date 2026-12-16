@@ -278,6 +278,16 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None, data_dir: Option
         risk, why = guard.classify_action("run_command", command, {"command": command})
         if risk == "CREDENTIAL_THEFT_BLOCKED":
             return _dump({"ok": False, "blocked_by_security": True, "error": f"❌ [資安阻斷] {why}"})
+        # 應用程式授權是最高原則：展開後的指令如果會開啟沒授權的程式，任何模式、任何前例都不執行
+        app_check = getattr(brain, "check_app_access", None)
+        if callable(app_check):
+            try:
+                app_block = app_check("run_background_shell", {"command": command})
+            except Exception:
+                app_block = None
+            if app_block:
+                return app_block if isinstance(app_block, str) else _dump(
+                    {"ok": False, "blocked_by_permission": True, "error": str(app_block)})
         tier, tier_why = _risk(command, tname)
         from core import governance
         strict = not governance.policy(_settings(brain))["custom_tool_precedent"]

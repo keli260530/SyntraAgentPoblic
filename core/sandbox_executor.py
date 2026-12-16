@@ -31,6 +31,12 @@ class SandboxExecutor:
             sandbox_root = _rp.local_appdata_dir() / "Syntra_Runtime" / "sandbox"
         self.sandbox_root = Path(sandbox_root)
         self.sandbox_root.mkdir(parents=True, exist_ok=True)
+        # 舊版沙箱會把 AppContainer SID 永久留在 WinSta0 上，導致新開的 Chromium/Electron 程式閃退；啟動時清掉殘留
+        try:
+            from core import appcontainer_launch as _ac
+            _ac.cleanup_stale_winsta_ace()
+        except Exception:
+            pass
 
     def _get_clean_env(self, custom_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         """
@@ -93,6 +99,7 @@ class SandboxExecutor:
         max_memory_mb: int = 512,
         clean_scratch_after: bool = True,
         allow_network: bool = False,
+        extra_files: Optional[Dict[str, bytes]] = None,
     ) -> Dict[str, Any]:
         """
         在 Job Object 與受控環境中執行腳本或指令。
@@ -102,6 +109,14 @@ class SandboxExecutor:
         session_id = f"box_{uuid.uuid4().hex[:8]}"
         scratch_dir = self.sandbox_root / session_id
         scratch_dir.mkdir(parents=True, exist_ok=True)
+        # 要一起放進沙箱的檔案（例如審查時複製進來的成品）：只接受沙箱目錄底下的相對路徑
+        for rel, data in (extra_files or {}).items():
+            rp = Path(str(rel).replace("\\", "/"))
+            if rp.is_absolute() or rp.drive or ".." in rp.parts or not rp.parts:
+                continue
+            dest = scratch_dir / rp
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data if isinstance(data, bytes) else str(data).encode("utf-8"))
 
         clean_env = self._get_clean_env()
 

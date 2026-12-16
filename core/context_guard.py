@@ -52,6 +52,13 @@ class ContextGuard:
 
     def get_idle_seconds(self) -> float:
         """取得使用者最後一次操作實體滑鼠或鍵盤至今的秒數（處理 32-bit unsigned TickCount 溢位）"""
+        try:   # 測試進行中有真人輸入監看：只算使用者親手的操作，Syntra 自己的模擬點擊不算
+            from core.test_session_guard import physical_idle_seconds
+            phys = physical_idle_seconds()
+            if phys is not None:
+                return phys
+        except Exception:
+            pass
         try:
             lii = LASTINPUTINFO()
             lii.cbSize = ctypes.sizeof(LASTINPUTINFO)

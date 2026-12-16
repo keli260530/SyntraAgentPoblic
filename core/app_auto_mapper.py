@@ -1105,6 +1105,70 @@ def enqueue_test_targets(targets: List[Dict[str, Any]], data_dir: Optional[Path]
     return merged
 
 
+NO_MODEL_MESSAGE = "還沒有接任何模型，先不學軟體；到「設定 → API」接好任一個雲端或本機模型後會自動開始。"
+
+
+def model_ready(brain) -> bool:
+    """學軟體要靠模型寫說明、判斷按鈕用途；沒接模型就先不學，免得存下沒有 AI 整理的半成品、又白白操作電腦。
+    拿不到判斷依據（例如沒有 api_manager）時不擋。"""
+    am = getattr(brain, "api_manager", None) if brain is not None else None
+    fn = getattr(am, "has_usable_model", None)
+    if not callable(fn):
+        return True
+    try:
+        return bool(fn())
+    except Exception:
+        return True
+
+
+MODEL_BROKEN_MESSAGE = "已設定的模型實際測試連不上（Key 錯、額度用完或本機模型沒開），先不學軟體；修好後會自動開始。"
+_MODEL_CHECK: Dict[str, Any] = {"sig": "", "ok": None, "ts": 0.0}
+_MODEL_OK_TTL = 6 * 3600.0     # 測通過：6 小時內不重測（每輪對話都會檢查，不能每次都打 API）
+_MODEL_FAIL_TTL = 600.0        # 測失敗：10 分鐘後再試；改了 API 設定則立刻重測
+
+
+def _model_config_signature(am) -> str:
+    """設定一改（新增、換 Key、停用）就不同；Key 只取雜湊，不留原文。"""
+    import hashlib
+    parts = []
+    for p in getattr(am, "providers", []) or []:
+        if not p.get("enabled", True):
+            continue
+        key_h = hashlib.sha256(str(p.get("api_key") or "").strip().encode("utf-8")).hexdigest()[:12]
+        parts.append(f"{p.get('id')}|{p.get('base_url')}|{key_h}|{','.join(map(str, p.get('models') or []))}")
+    return hashlib.sha256("|".join(sorted(parts)).encode("utf-8")).hexdigest()
+
+
+async def ensure_model_working(brain, timeout: float = 45.0) -> bool:
+    """有設定還不夠：實際送一次請求，至少一個模型真的有回應才算接好。結果依設定快取。"""
+    if not model_ready(brain):
+        return False
+    am = getattr(brain, "api_manager", None) if brain is not None else None
+    tester = getattr(am, "test_connection", None)
+    if not callable(tester):
+        return True  # 沒辦法實測就不擋（與 model_ready 一致）
+    sig = _model_config_signature(am)
+    now = time.time()
+    if _MODEL_CHECK["sig"] == sig and _MODEL_CHECK["ok"] is not None:
+        ttl = _MODEL_OK_TTL if _MODEL_CHECK["ok"] else _MODEL_FAIL_TTL
+        if now - float(_MODEL_CHECK["ts"]) < ttl:
+            return bool(_MODEL_CHECK["ok"])
+    from .api_manager import is_local_endpoint
+    candidates = [p for p in (getattr(am, "providers", []) or []) if p.get("enabled", True)
+                  and (str(p.get("api_key") or "").strip() or is_local_endpoint(p.get("base_url", "")))]
+    ok = False
+    for p in candidates:
+        try:
+            res = await asyncio.wait_for(tester(p["id"]), timeout=timeout)
+            if isinstance(res, dict) and res.get("ok"):
+                ok = True
+                break
+        except Exception as e:  # noqa: BLE001
+            logger.debug("模型實測失敗 %s：%s", p.get("id"), e)
+    _MODEL_CHECK.update(sig=sig, ok=ok, ts=time.time())
+    return ok
+
+
 def _is_user_using_computer(brain, strict: bool = True) -> bool:
     """檢查使用者是否正在用電腦（有操作、看影片、打遊戲），若是則讓出控制權給使用者優先。
     strict=False 用於使用者當下親自要求的單一軟體：只看緊急停止／遊戲／影片／免打擾，不因剛動過滑鼠就暫停。"""
@@ -1280,7 +1344,15 @@ async def run_idle_test_worker(
     正在測的軟體留在佇列最前面（斷點），下次閒置從它繼續。"""
     if _IDLE_WORKER_STATE["busy"]:
         return {"ok": True, "tested": 0, "remaining": has_pending_test_queue(data_dir), "busy": True, "results": []}
-    _IDLE_WORKER_STATE["busy"] = True
+    _IDLE_WORKER_STATE["busy"] = True  # 實測模型要等一下，先佔住免得同時跑兩個
+    try:
+        model_ok = await ensure_model_working(brain)
+    except Exception:
+        model_ok = False
+    if not model_ok:
+        _IDLE_WORKER_STATE["busy"] = False
+        return {"ok": True, "tested": 0, "remaining": has_pending_test_queue(data_dir), "waiting_for_model": True,
+                "message": NO_MODEL_MESSAGE if not model_ready(brain) else MODEL_BROKEN_MESSAGE, "results": []}
     tested_now: List[Dict[str, Any]] = []
     paused = False
     sandbox = LazyTestSandbox()
@@ -1320,7 +1392,51 @@ async def run_idle_test_worker(
             "paused_for_user": paused, "results": tested_now}
 
 
+def _start_desktop_session(app_entry: Dict[str, Any]):
+    """開測前記下桌面現場（失敗就不收拾，絕不影響實測本身）。"""
+    try:
+        from core.test_session_guard import DesktopSession
+        name = f"軟體實測 {app_entry.get('name') or app_entry.get('key') or ''}".strip()
+        return DesktopSession(name).start()
+    except Exception:
+        return None
+
+
 async def live_test_and_complete_map(
+    app_entry: Dict[str, Any],
+    brain=None,
+    data_dir: Optional[Path] = None,
+    atlas_dir: Optional[Path] = None,
+    knowledge_dir: Optional[Path] = None,
+    sandbox_dir: Optional["LazyTestSandbox"] = None,
+    foreground_request: bool = False,
+) -> Dict[str, Any]:
+    """實測一個軟體，並保護使用者的桌面現場：開測前記下原本開著的視窗與分頁，測完（含中途暫停）
+    只關測試期間新開的——原本就開著的、使用者自己開的、有未儲存內容的一律不碰。
+    測試中改用「真人輸入監看」判斷使用者是否在用電腦，Syntra 自己的模擬點擊不會被誤判。"""
+    session = await asyncio.to_thread(_start_desktop_session, app_entry)
+    rep = None
+    try:
+        res = await _live_test_and_complete_map_impl(
+            app_entry, brain=brain, data_dir=data_dir, atlas_dir=atlas_dir, knowledge_dir=knowledge_dir,
+            sandbox_dir=sandbox_dir, foreground_request=foreground_request)
+    finally:
+        if session is not None:
+            try:
+                rep = await asyncio.to_thread(session.restore)
+                await asyncio.to_thread(session.stop)
+            except Exception:
+                rep = None
+    if session is not None and rep is not None and isinstance(res, dict):
+        res["desktop_restore"] = rep.as_dict()
+        if rep.closed_windows or rep.closed_tabs or rep.left_open:
+            res.setdefault("test_notes", [])
+            if isinstance(res["test_notes"], list):
+                res["test_notes"] = res["test_notes"] + [f"測後收拾：{rep.summary()}"]
+    return res
+
+
+async def _live_test_and_complete_map_impl(
     app_entry: Dict[str, Any],
     brain=None,
     data_dir: Optional[Path] = None,
@@ -1895,6 +2011,11 @@ async def check_new_apps_on_startup_or_turn(
     輕量檢查：若從未掃描過電腦軟體，或偵測到新下載/新安裝的軟體，
     通知使用者並詢問是否允許構建使用說明與操作地圖（同批不重複打擾）。
     """
+    if not model_ready(brain):
+        # 第一次安裝還沒接模型：先不掃描、不記時間，接好模型後再從頭開始
+        return {"ok": False, "waiting_for_model": True, "message": NO_MODEL_MESSAGE}
+    if not await ensure_model_working(brain):
+        return {"ok": False, "waiting_for_model": True, "model_broken": True, "message": MODEL_BROKEN_MESSAGE}
     state = load_state(data_dir)
     now = time.time()
     if now - float(state.get("last_scan_ts") or 0.0) < 300.0 and state.get("initialized"):

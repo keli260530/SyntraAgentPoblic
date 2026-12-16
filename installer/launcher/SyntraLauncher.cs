@@ -9,7 +9,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Syntra 星樞")]
 [assembly: AssemblyProduct("Syntra 星樞")]
 [assembly: AssemblyDescription("Syntra 星樞 桌面協作平台")]
-[assembly: AssemblyVersion("2.5.1.0")]
+[assembly: AssemblyVersion("1.0.0.0")]
 
 internal static class SyntraLauncher
 {

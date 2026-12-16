@@ -55,8 +55,10 @@ ALWAYS_KEEP = (
     "list_folder", "grep_files",  # 像檔案總管一樣找東西：列資料夾排序計數、逐檔搜尋文字
     "get_system_info",  # 電腦規格與系統設定（不用解析 systeminfo）
     "query_table",  # Excel／CSV 篩選加總計數（程式計算）
-    "app_howto", "write_text_file", "manage_files", "open_file_in_app",  # 軟體操作知識庫：操作軟體前先查、寫檔一步完成
+    "app_howto", "write_text_file", "edit_word_document", "manage_files", "open_file_in_app",  # 軟體操作知識庫：操作軟體前先查、寫檔一步完成
     "web_howto",  # 操作網頁前先查：通用網站參考＋使用者確認過的網站心得
+    "extract_products",  # 購物比價讀價格／庫存（本機選擇器沒重訓前也要看得到）
+    "news_search", "market_quote", "calculate",  # 最新新聞、股票匯率行情、精準計算（不靠模型心算）
     "open_url_for_user",  # 使用者自己要看的網頁開在他畫面上的預設瀏覽器（背景瀏覽器使用者看不到）
     "research_app_howto", "type_in_app", "read_app_document", "find_app_feature", "use_app_feature",  # 上網查操作方法；在已開啟的軟體裡輸入文字（read_app_help／save_app_knowledge 沒列出也照樣能執行）
     "declare_long_running_task", "ask_other_ai",  # 長時間任務先告知系統；自己做不到時找其他 AI 幫忙
@@ -66,24 +68,27 @@ FAMILIES: Dict[str, Sequence[str]] = {
     "ui": ("list_windows", "read_app_document", "read_local_file", "search_local_files",
            "inspect_accessibility_tree", "ui_invoke", "ui_type", "ui_click", "ui_read_text"),
     "app_doc": ("read_app_document", "read_local_file", "search_local_files", "ui_read_text",
-                "write_text_file", "open_file_in_app", "type_in_app",
+                "write_text_file", "edit_word_document", "open_file_in_app", "type_in_app",
                 "app_howto", "learn_app_ui", "find_app_feature", "use_app_feature",
                 "probe_app_interfaces", "list_demo_playbooks", "run_demo_playbook"),
     "recall": ("recall_activity", "memory_search", "search_local_files", "read_local_file"),
     "files": ("list_folder", "grep_files", "manage_files", "find_duplicate_files", "read_local_file", "search_local_files", "query_table"),
     "screen": ("capture_desktop_screen", "watch_video", "click_screen", "type_text", "ocr_screen",
                "computer_key", "computer_scroll", "computer_drag", "computer_wait", "computer_read_pages"),
-    "browser": ("browser_navigate", "browser_screenshot", "browser_extract", "browser_click",
+    "browser": ("browser_navigate", "browser_screenshot", "browser_extract", "browser_click", "find_places", "extract_products",
                 "browser_type", "browser_close", "web_howto", "open_url_for_user"),
     "gmail": ("gmail_list_messages", "gmail_read_message", "gmail_send_message"),
-    "credential": ("list_credentials", "fill_credential", "list_windows", "inspect_accessibility_tree", "ui_click"),
+    "credential": ("list_credentials", "fill_credential", "get_profile_info", "list_windows", "inspect_accessibility_tree", "ui_click"),
     "gcalendar": ("gcalendar_list_events", "gcalendar_create_event"),
     "gdrive": ("gdrive_search_files", "gdrive_upload_file"),
     "skills": ("list_installed_skills", "run_skill_script", "install_skill"),
-    "files": ("scan_files_for_organize", "apply_file_organization", "clean_up_files", "daily_undo_organize"),
+    "file_organize": ("scan_files_for_organize", "apply_file_organization", "clean_up_files", "daily_undo_organize"),
+    "agenda": ("agenda_add", "agenda_list", "agenda_find_free", "agenda_update", "agenda_delete",
+               "agenda_export", "agenda_import"),
     "schedule": ("create_schedule", "list_schedules", "update_schedule", "delete_schedule",
                  "run_schedule_now", "get_schedule_history", "report_schedule_result"),
     "syntra_self": ("find_syntra_feature", "use_syntra_feature"),
+    "default_apps": ("list_default_apps", "set_default_app", "open_file_in_app", "open_url_for_user", "list_installed_skills"),
     "ghost": ("ghost_launch_app", "ghost_list_windows", "ghost_inspect_window", "ghost_click", "ghost_type", "ghost_key", "ghost_scroll", "ghost_close_app"),
 }
 _FAMILY_OF = {tool: fam for fam, tools in FAMILIES.items() for tool in tools if tool != "list_windows"

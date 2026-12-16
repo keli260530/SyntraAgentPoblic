@@ -96,7 +96,16 @@ def _looks_personal(name: str) -> bool:
     low = name.lower()
     if re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", low) or re.search(r"\d{6,}", low):
         return True
-    return any(t and t in low for t in _personal_tokens())
+    # 整個詞比對（前後不是英數字）：帳號叫 tim 時，Time／Timer／Optimize 不是個資；中文名字沒有詞界線，照子字串比
+    for t in _personal_tokens():
+        if not t:
+            continue
+        if re.fullmatch(r"[a-z0-9._-]+", t):
+            if len(t) >= 2 and re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", low):
+                return True
+        elif t in low:
+            return True
+    return False
 
 
 def merge(cat: Dict[str, Any], area: str, metas: Sequence[Dict[str, Any]]) -> int:
@@ -415,16 +424,20 @@ async def enrich_async(process_name: str, app_name: str, call_llm: Callable[...,
 async def _enrich(process_name, app_name, call_llm, batch, max_batches, data_dir, before_batch) -> int:
     with _lock:
         cat = load(process_name, data_dir)
-    todo = [i for i, f in enumerate(cat["features"]) if needs_enrich(f)]
+    # 用功能的識別碼記待辦，不用清單位置：每批之間會重新讀檔，清單可能被別的探索截掉或重排
+    todo = [feature_id(f) for f in cat["features"] if needs_enrich(f)]
     done = 0
     fails = 0
     for start in range(0, min(len(todo), batch * max_batches), batch):
         if before_batch is not None:
             await before_batch()
-        chunk = todo[start:start + batch]
-        items = [{"id": n, "feature": feature_id(cat["features"][i]),
-                  **({"help": cat["features"][i]["help"]} if cat["features"][i].get("help") else {})}
-                 for n, i in enumerate(chunk)]
+        by_id_now = {feature_id(f): f for f in cat["features"]}
+        chunk = [fid for fid in todo[start:start + batch] if fid in by_id_now]
+        if not chunk:
+            continue
+        items = [{"id": n, "feature": fid,
+                  **({"help": by_id_now[fid]["help"]} if by_id_now[fid].get("help") else {})}
+                 for n, fid in enumerate(chunk)]
         prompt = (f"下面是從軟體「{app_name}」介面上讀到的功能（位置 › 名稱，以及軟體自己的說明）。\n"
                   "請依你對這個軟體的了解，替每一個寫：desc＝一句繁體中文說它能做什麼；"
                   "say＝使用者想用它時至少 3 種常見說法，要包含它能做出的具體種類或結果的名稱"
@@ -459,12 +472,14 @@ async def _enrich(process_name, app_name, call_llm, batch, max_batches, data_dir
         fails = 0
         with _lock:
             cat = load(process_name, data_dir)
-            for i, (d, say, when) in got.items():
-                if i < len(cat["features"]):
-                    cat["features"][i]["desc"] = d or "（用途不明）"
+            by_id = {feature_id(f): f for f in cat["features"]}
+            for fid, (d, say, when) in got.items():
+                f = by_id.get(fid)
+                if f is not None:
+                    f["desc"] = d or "（用途不明）"
                     if say:
-                        cat["features"][i]["say"] = say
-                    cat["features"][i]["when"] = when
+                        f["say"] = say
+                    f["when"] = when
                     done += 1
             save(cat, data_dir)
     return done

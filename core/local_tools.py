@@ -78,13 +78,59 @@ try:  # 系統資訊（像打開「設定 → 系統 → 關於」）：版本�
     TOOL_SPECS += _SYSINFO_SPECS
 except Exception:
     _SYSINFO_SPECS = []
+try:  # 目前位置（Windows 定位服務；位置是個資，權限預設每次詢問）
+    from core.location_tool import TOOL_SPECS as _LOC_SPECS
+    TOOL_SPECS += _LOC_SPECS
+except Exception:
+    _LOC_SPECS = []
+try:  # 找附近的店（地圖搜尋＋程式讀評分／地址／座標算距離）
+    from core.place_finder import TOOL_SPECS as _PLACE_SPECS
+    TOOL_SPECS += _PLACE_SPECS
+except Exception:
+    _PLACE_SPECS = []
+try:  # 購物比價：讀商品頁／搜尋頁的價格、庫存（標準商品資料優先；網站擋背景瀏覽器就改用使用者的瀏覽器）
+    from core.product_extract import TOOL_SPECS as _PRODUCT_SPECS
+    TOOL_SPECS += _PRODUCT_SPECS
+except Exception:
+    _PRODUCT_SPECS = []
 try:  # 表格篩選＋統計（像 Excel 篩選再 SUM／COUNT，由程式計算不靠心算）
     from core.table_query import TOOL_SPECS as _TABLE_SPECS
     TOOL_SPECS += _TABLE_SPECS
 except Exception:
     _TABLE_SPECS = []
+try:  # 日常資訊：最新新聞（多來源合併）、股票匯率行情、Excel 公式精準計算（都不需要金鑰）
+    from core.info_tools import TOOL_SPECS as _INFO_SPECS
+    TOOL_SPECS += _INFO_SPECS
+except Exception:
+    _INFO_SPECS = []
+try:  # 個人行事曆：排行程、找空檔、提醒、匯出入 .ics（不需要任何帳號）
+    from core.agenda import TOOL_SPECS as _AGENDA_SPECS
+    TOOL_SPECS += _AGENDA_SPECS
+except Exception:
+    _AGENDA_SPECS = []
+try:  # 找可合法使用的圖片（CC 授權／公眾領域），簡報與報告配圖用
+    from core.image_search import TOOL_SPECS as _IMAGE_SPECS
+    TOOL_SPECS += _IMAGE_SPECS
+except Exception:
+    _IMAGE_SPECS = []
+try:  # 文字轉語音（Windows 內建聲音，離線）：語音摘要、念課文
+    from core.audio_tools import TOOL_SPECS as _AUDIO_SPECS
+    TOOL_SPECS += _AUDIO_SPECS
+except Exception:
+    _AUDIO_SPECS = []
+try:  # 傳訊息／檔案到使用者手機（Discord、Telegram 哪個有設定就用哪個）
+    from core.remote_channels import TOOL_SPECS as _REMOTE_SPECS
+    TOOL_SPECS += _REMOTE_SPECS
+except Exception:
+    _REMOTE_SPECS = []
 TOOL_NAMES = {t["name"] for t in TOOL_SPECS}
-READ_ONLY = set(TOOL_NAMES) - {"run_demo_playbook"}   # 重播會操作介面：不並行、自己會先請使用者同意
+READ_ONLY = set(TOOL_NAMES) - {"run_demo_playbook",   # 重播會操作介面：不並行、自己會先請使用者同意
+                                "find_places",         # 共用背景瀏覽器：不能和其他 browser_* 同時跑
+                                "extract_products",
+                                "find_images",         # 會寫檔到使用者資料夾
+                                "text_to_speech",      # 語音合成同時只能一段
+                                "send_to_phone",       # 會把內容送出電腦
+                                "agenda_add", "agenda_update", "agenda_delete", "agenda_export", "agenda_import"}
 
 # ---------------------------------------------------------------- OCR
 _OCR_PS = r"""
@@ -502,6 +548,32 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, Op
             from core import table_query as _tq
             text = await asyncio.to_thread(_tq.run_tool, name, args)
             return (sec.sanitize_secrets(text) if sec else text), None
+        if name == "find_places":
+            from core import place_finder as _pf
+            return await _pf.run_tool(name, args, brain)
+        if name == "extract_products":
+            from core import product_extract as _px
+            return await _px.run_tool(name, args, brain)
+        if name == "send_to_phone":
+            from core import remote_channels as _rc
+            import json as _json
+            return _json.dumps(await _rc.run_tool(name, args), ensure_ascii=False), None
+        if name == "text_to_speech":
+            from core import audio_tools as _au
+            import json as _json
+            return _json.dumps(await asyncio.to_thread(_au.run_tool, name, args), ensure_ascii=False), None
+        if name == "find_images":
+            from core import image_search as _img
+            return await _img.run_tool(name, args, brain)
+        if name.startswith("agenda_"):
+            from core import agenda as _ag
+            return await asyncio.to_thread(_ag.run_tool, name, args), None
+        if name in ("news_search", "market_quote", "calculate"):
+            from core import info_tools as _info
+            return await _info.run_tool(name, args, brain)
+        if name == "get_current_location":
+            from core import location_tool as _loc
+            return await asyncio.to_thread(_loc.run_tool, name, args), None
         if name == "get_system_info":
             from core import system_info as _si
             return await asyncio.to_thread(_si.run_tool, name, args), None

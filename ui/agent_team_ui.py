@@ -75,7 +75,7 @@ class AgentTeamMixin(AgentTeamExtrasMixin, WordFontScaleMixin):
             tools=self._team_tool_nodes, tool_links=self._team_tool_links, connect=self._team_connect,
             unlink_tool=self._team_unlink_tool, add_tool=self._team_add_tool, edit_tool=self._team_edit_tool,
             remove_tool=self._team_remove_tool, agent_menu_extra=self._team_agent_menu_extra,
-            moved=self._team_schedule_save, pick_model=self._team_pick_model))
+            moved=self._team_schedule_save, pick_model=self._team_pick_model, run_note=self._team_run_note))
         self.agent_canvas_box = self._team_build_canvas_box(self.agent_canvas)
         self.agent_canvas_box.hide()
         view_layout.addWidget(self.agent_canvas_box)
@@ -723,6 +723,7 @@ class AgentTeamMixin(AgentTeamExtrasMixin, WordFontScaleMixin):
             traceback.print_exc()
 
     def _team_tick_impl(self):
+        team.set_leader_preference(getattr(self, "_main_agent_id", None))   # 畫布團隊的組長＝⭐ 主控
         if self.is_canvas_view and self.agent_canvas.isVisible():
             if set(self.agent_canvas.cards) != set(self.agent_slots):
                 self.agent_canvas.refresh()

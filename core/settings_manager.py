@@ -29,6 +29,7 @@ class SettingsManager:
 
     def __init__(self, data_dir: Optional[Path] = None):
         from core import runtime_paths as _rp
+        self._custom_data_dir = data_dir is not None
         self.base_dir = _rp.runtime_base_dir()
         self.data_dir = Path(data_dir) if data_dir is not None else _rp.writable_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -86,6 +87,7 @@ class SettingsManager:
                 "auto_send_feedback": True,
             },
             "autostart_enabled": True,
+            "onboarding_completed": False,
             "permissions": default_permissions(),
         }
 
@@ -134,6 +136,13 @@ class SettingsManager:
             if tg or tok:
                 tg["has_bot_token"] = bool(tok)
                 data["telegram"] = tg
+            ln = data.get("line") or {}
+            ln_secret = str(ln.pop("channel_secret", "") or "")
+            ln_token = str(ln.pop("access_token", "") or "")
+            if ln or ln_secret or ln_token:
+                ln["has_channel_secret"] = bool(ln_secret)
+                ln["has_access_token"] = bool(ln_token)
+                data["line"] = ln
             wh = data.get("webhook") or {}
             sec = str(wh.pop("secret", "") or "")
             if wh or sec:
@@ -179,6 +188,11 @@ class SettingsManager:
                     self._settings["discord"][k] = d_in[k]
             if "bot_token" in d_in and d_in["bot_token"] and "..." not in str(d_in["bot_token"]):
                 self._settings["discord"]["bot_token"] = str(d_in["bot_token"]).strip()
+            if "allowed_user_ids" in d_in:   # 誰可以從 Discord 下指令（空白＝誰都不行）
+                raw = d_in["allowed_user_ids"]
+                if isinstance(raw, str):
+                    raw = raw.replace("，", ",").split(",")
+                self._settings["discord"]["allowed_user_ids"] = [str(x).strip() for x in raw or [] if str(x).strip()]
 
         # 治理等級與它管的單獨選項（空字串＝跟著治理等級）
         if payload.get("governance_level") in ("relaxed", "balanced", "strict"):
@@ -209,6 +223,27 @@ class SettingsManager:
                 t_out["allowed_chat_ids"] = [str(x).strip() for x in raw_ids or [] if str(x).strip()]
             if str(t_in.get("bot_token") or "").strip():
                 t_out["bot_token"] = str(t_in["bot_token"]).strip()
+        # LINE 雙向遠端（密鑰／Token 只在有填新值時更新）
+        if isinstance(payload.get("line"), dict):
+            l_in, l_out = payload["line"], self._settings.setdefault("line", {})
+            for k in ("enabled", "notify_on_security", "auto_tunnel"):
+                if k in l_in:
+                    l_out[k] = bool(l_in[k])
+            if "allowed_user_ids" in l_in:
+                raw_ids = l_in["allowed_user_ids"]
+                if isinstance(raw_ids, str):
+                    raw_ids = raw_ids.replace("，", ",").split(",")
+                l_out["allowed_user_ids"] = [str(x).strip() for x in raw_ids or [] if str(x).strip()]
+            if "public_url" in l_in:
+                l_out["public_url"] = str(l_in["public_url"] or "").strip()
+            if "port" in l_in:
+                try:
+                    l_out["port"] = max(1024, min(65535, int(l_in["port"])))
+                except (TypeError, ValueError):
+                    pass
+            for k in ("channel_secret", "access_token"):
+                if str(l_in.get(k) or "").strip():
+                    l_out[k] = str(l_in[k]).strip()
         # 通用 Webhook（密鑰由程式產生，只能「重新產生」不能手填）
         if isinstance(payload.get("webhook"), dict):
             w_in, w_out = payload["webhook"], self._settings.setdefault("webhook", {})
@@ -311,3 +346,31 @@ class SettingsManager:
             except Exception:
                 continue
         return results
+
+    def _onboarding_marker_file(self) -> Optional[Path]:
+        """跨搬移／跨重開機的首次引導已顯示標記檔（自訂 data_dir 測試環境不共用本機標記）。"""
+        if getattr(self, "_custom_data_dir", False):
+            return None
+        appdata = os.environ.get("APPDATA", "")
+        base = Path(appdata) / "SyntraHub" if appdata else (Path.home() / "AppData" / "Roaming" / "SyntraHub")
+        return base / ".onboarding_shown"
+
+    def is_onboarding_completed(self) -> bool:
+        if bool(self._settings.get("onboarding_completed", False)):
+            return True
+        marker = self._onboarding_marker_file()
+        return bool(marker and marker.exists())
+
+    def set_onboarding_completed(self, completed: bool = True) -> None:
+        self._settings["onboarding_completed"] = bool(completed)
+        self.save()
+        marker = self._onboarding_marker_file()
+        if marker is not None:
+            try:
+                if completed:
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.write_text(datetime.datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
+                else:
+                    marker.unlink(missing_ok=True)
+            except Exception:
+                pass

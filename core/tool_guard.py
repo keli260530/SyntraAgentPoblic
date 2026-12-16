@@ -31,6 +31,8 @@ _RELAXED = {
     "capture_desktop_screen", "browser_screenshot", "ocr_screen", "watch_video",
 }
 
+# 工具結果是「使用者拒絕／停用」：和 agent_turn._DENIED_RE 同一個格式
+_DENIED_OUT_RE = re.compile(r'"blocked_by_(?:security|permission)"\s*:\s*true', re.I)
 _AUTO_FIX_CUTOFF = 0.84   # 相似度高於此值才自動改名
 _SUGGEST_CUTOFF = 0.5
 
@@ -347,9 +349,15 @@ class ToolGuard:
             if not err:
                 limit = REPEAT_LIMIT_RELAXED if name in _RELAXED else REPEAT_LIMIT
                 if self._streak >= limit and _signature(name, c["args"]) == self._last_sig:
-                    err = (f"🔁 你已經連續 {self._streak} 次用完全相同的參數呼叫 `{name}`，每次結果都一樣，"
-                           "這次沒有再執行。請改用不同的參數或別的工具；"
-                           "如果資料已經足夠，就直接用繁體中文回覆使用者。")
+                    if _DENIED_OUT_RE.search(str(self._last_out or "")[:800]):
+                        # 被使用者拒絕的操作：不能叫模型「改用別的工具」——那等於教它繞過使用者的決定
+                        err = (f"🔁 `{name}` 已經被使用者拒絕，這次沒有再執行。不要再試，也不要改用其他工具、"
+                               "其他程式或其他 AI 去完成同一件事，更不要自己假設或編造它的結果。"
+                               "請如實告訴使用者哪一步被擋住、需要批准什麼才能繼續。")
+                    else:
+                        err = (f"🔁 你已經連續 {self._streak} 次用完全相同的參數呼叫 `{name}`，每次結果都一樣，"
+                               "這次沒有再執行。請改用不同的參數或別的工具；"
+                               "如果資料已經足夠，就直接用繁體中文回覆使用者。")
             if err:
                 c["guard_error"] = err
             if notes:

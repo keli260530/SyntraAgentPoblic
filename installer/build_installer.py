@@ -11,6 +11,7 @@
 2. 內建 Python：複製本機 Python 3.11（不需要下載）＋程式實際用到的套件，裁掉用不到的大型檔案。
    runtime\\Syntra.exe 是改過名稱與圖示的 pythonw.exe，工作管理員會顯示「Syntra 星樞」。
 3. 安裝目錄根的 Syntra.exe（C# 小啟動器）用內建環境開桌面版 desktop_app.py。
+4. 安裝目錄根的 Uninstall.exe（C# 解除安裝程式）清掉安裝與執行時放到系統上的所有東西。
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ ICON = ROOT / "assets" / "syntra_icon.ico"
 # ----------------------------------------------------------------------------- 程式檔白名單（僅含主程式，嚴禁夾帶閉源 DLC 或個人資料）
 APP_DIRS = ["core", "ui", "cli", "assets", "scripts", "installer"]
 APP_FILES = [
-    "desktop_app.py", "syntra_headless.py", "tray_launcher.py", "server.py",
+    "desktop_app.py", "syntra_headless.py", "tray_launcher.py",
     "requirements.txt", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "VERSION",
     "一鍵安裝_Syntra.bat", "開啟_Syntra_星樞.bat", "開啟_Syntra_星樞.vbs", "開啟_Syntra_無介面伺服器.bat",
 ]
@@ -56,7 +57,8 @@ EXCLUDE_GLOBS = ["*.pyc", "*.pyo", "*.log", "*.jsonl", "*.tmp", "*.bak", "*.dpap
 EXCLUDE_FILES = {
     "scripts/apply_custom_icon.py", "scripts/build_protected_dlc.py",
     "scripts/skill_bench.py", "scripts/bench_fixture_app.py",
-    "scripts/edit_bench.py", "scripts/gaia_bench.py",
+    "scripts/edit_bench.py", "scripts/gaia_bench.py", "scripts/generate_redeem_codes.py",
+    "scripts/remote_bench.py",   # 遠端 bot 實測（開發用）
     "scripts/train_tool_router.py", "scripts/eval_tool_calling.py",
     "scripts/totp_bind.py", "scripts/watchdog_immortal.py",
     "assets/gemini_icon.ico", "assets/gemini_icon.png", "assets/custom_agent_icon_original.jpg",
@@ -299,7 +301,7 @@ def _csc() -> Path:
 def compile_cs(src: Path, out: Path, resources: List[Tuple[Path, str]] = ()) -> None:
     args = [str(_csc()), "/nologo", "/target:winexe", "/optimize+", "/codepage:65001", f"/out:{out}",
             "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:Microsoft.CSharp.dll",
-            "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll"]
+            "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll", "/r:System.Management.dll"]
     if ICON.exists():
         args.append(f"/win32icon:{ICON}")
     for path, name in resources:
@@ -336,6 +338,7 @@ def build() -> Path:
     n_dist, n_site = build_runtime(STAGE / "runtime")
     print(f"內建執行環境：Python {sys.version.split()[0]}＋{n_dist} 個套件（{n_site} 個檔案）")
     compile_cs(ROOT / "installer" / "launcher" / "SyntraLauncher.cs", STAGE / "Syntra.exe")
+    compile_cs(ROOT / "installer" / "launcher" / "SyntraUninstaller.cs", STAGE / "Uninstall.exe")
     n = make_payload(STAGE, PAYLOAD)
     print(f"封包：{n} 個檔案，{PAYLOAD.stat().st_size / 1e6:.0f} MB")
     compile_cs(ROOT / "installer" / "launcher" / "ModernWizardInstaller.cs", OUT_EXE,
@@ -381,7 +384,7 @@ def test(setup: Path) -> bool:
     import json
     import tempfile
     target = Path(tempfile.mkdtemp(prefix="syntra_install_test_"))
-    r = subprocess.run([str(setup), "/S", f"/D={target}"], timeout=900)
+    r = subprocess.run([str(setup), "/S", "/NOREG", f"/D={target}"], timeout=900)
     if r.returncode != 0:
         print(f"❌ 靜默安裝失敗（代碼 {r.returncode}）")
         return False
@@ -404,8 +407,25 @@ def test(setup: Path) -> bool:
     ok = not res["failed"] and not res["outside_sys_path"] and not res["modules_loaded_from_outside"]
     print(json.dumps(res, ensure_ascii=False, indent=2))
     print("✅ 驗證通過：沒有 Python 的環境也能載入整個程式" if ok else "❌ 驗證未通過")
-    for exe in (target / "Syntra.exe", target / "runtime" / "Syntra.exe"):
+    for exe in (target / "Syntra.exe", target / "runtime" / "Syntra.exe", target / "Uninstall.exe"):
         print(f"   {exe.relative_to(target)} 存在：{exe.exists()}")
+    return ok and test_uninstall(target)
+
+
+def test_uninstall(target: Path) -> bool:
+    """用安裝出來的 Uninstall.exe 靜默解除安裝；系統位置全部改指到測試資料夾，不碰本機真正的桌面與登錄檔。"""
+    import tempfile
+    import time
+    fake = Path(tempfile.mkdtemp(prefix="syntra_uninstall_sys_"))
+    r = subprocess.run([str(target / "Uninstall.exe"), "/S", f"/TESTROOT={fake}"], timeout=300)
+    for _ in range(40):   # 收尾的 cmd 會在 Uninstall.exe 結束後幾秒刪掉剩下的自己
+        if not target.exists():
+            break
+        time.sleep(0.5)
+    shutil.rmtree(fake, ignore_errors=True)
+    ok = r.returncode == 0 and not target.exists()
+    print("✅ 解除安裝驗證通過：安裝目錄已完全刪除" if ok else
+          f"❌ 解除安裝驗證未通過（代碼 {r.returncode}，目錄還在：{target.exists()}）")
     return ok
 
 

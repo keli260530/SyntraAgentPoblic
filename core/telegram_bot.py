@@ -57,8 +57,14 @@ class TelegramBridge:
         self._offset = 0
         self._ui_broadcast_cb: Optional[Callable] = None
         self._busy: set = set()
+        self.status: Dict[str, Any] = {"state": "off", "detail": ""}
         try:
             security_guard.register_approval_callback(self._on_ticket)
+        except Exception:
+            pass
+        try:
+            from core import remote_channels
+            remote_channels.register("telegram", self)
         except Exception:
             pass
 
@@ -112,6 +118,11 @@ class TelegramBridge:
     # ── 送訊息 ────────────────────────────────────────────────────────────
     def _clean(self, text: str) -> str:
         try:
+            from .math_text import render as _render_math   # Telegram 不排版 LaTeX
+            text = _render_math(text or "")
+        except Exception:
+            pass
+        try:
             return self.security_guard.sanitize_secrets(text or "")
         except Exception:
             return text or ""
@@ -133,6 +144,54 @@ class TelegramBridge:
             except Exception:
                 pass
         return ok
+
+    async def send_file_batch(self, message: str, files: List[str]) -> bool:
+        """傳文字＋檔案給所有授權的聊天（send_to_phone 用）。"""
+        if not self.enabled():
+            return False
+        from pathlib import Path
+        ok = await self.broadcast(message) if message else True
+        for cid in _ids(self.cfg().get("allowed_chat_ids")):
+            for f in files or []:
+                p = Path(f)
+                try:
+                    with open(p, "rb") as fh:
+                        r = await self.api("sendDocument", {"chat_id": str(cid)},
+                                           files={"document": (p.name, fh.read())}, timeout=120)
+                    ok = bool(r.get("ok")) and ok
+                except OSError:
+                    ok = False
+        return ok
+
+    async def _download_file(self, file_id: str, name: str) -> str:
+        """使用者在 Telegram 傳來的檔案／照片 → 存到「文件\\Syntra\\遠端收到的檔案」（Bot API 上限 20MB）。"""
+        import re as _re
+        from pathlib import Path
+        info = await self.api("getFile", {"file_id": file_id})
+        fp = ((info or {}).get("result") or {}).get("file_path")
+        if not fp:
+            return ""
+        try:
+            from core.runtime_paths import user_data_root
+            folder = user_data_root() / "遠端收到的檔案"
+        except Exception:
+            folder = Path.home() / "Documents" / "Syntra" / "遠端收到的檔案"
+        folder.mkdir(parents=True, exist_ok=True)
+        name = _re.sub(r'[\\/:*?"<>|\r\n]+', "_", name or Path(fp).name)[:120] or "file"
+        dest = folder / name
+        k = 2
+        while dest.exists():
+            dest = folder / f"{Path(name).stem}_{k}{Path(name).suffix}"
+            k += 1
+        try:
+            async with self._client(60) as c:
+                r = await c.get(f"{API}/file/bot{self._token()}/{fp}")
+            if r.status_code == 200 and len(r.content) <= 20 * 1024 * 1024:
+                dest.write_bytes(r.content)
+                return str(dest)
+        except Exception:
+            pass
+        return ""
 
     async def broadcast(self, text: str, buttons=None, photo_b64: Optional[str] = None) -> bool:
         if not self.enabled():
@@ -170,8 +229,18 @@ class TelegramBridge:
                                                 "allowed_updates": ["message", "callback_query"]},
                                  timeout=POLL_TIMEOUT + 10)
             if not res.get("ok"):
-                await asyncio.sleep(8)
+                code = res.get("error_code")
+                why = {401: "Bot Token 錯誤或已失效（到 @BotFather 用 /token 重新取得）",
+                       404: "Bot Token 錯誤（找不到這個機器人）",
+                       409: "這個機器人同時被別的程式接收訊息（另一台電腦的 Syntra，或設定了 webhook）"}.get(code)
+                msg = f"Telegram 連不上：{why}" if why else f"Telegram 連線失敗：{res.get('description') or '網路問題'}"
+                if self.status.get("detail") != msg:
+                    print(f"[telegram] {msg}", flush=True)
+                self.status = {"state": "error", "detail": msg}
+                await asyncio.sleep(60 if why else 8)    # 設定錯了就慢慢試，等使用者改
                 continue
+            if self.status.get("state") != "connected":
+                self.status = {"state": "connected", "detail": "已連線"}
             for upd in res.get("result") or []:
                 self._offset = max(self._offset, int(upd.get("update_id", 0)) + 1)
                 try:
@@ -207,8 +276,11 @@ class TelegramBridge:
 
     async def _on_message(self, m: Dict[str, Any]) -> None:
         chat_id = (m.get("chat") or {}).get("id")
-        text = str(m.get("text") or "").strip()
-        if not text or chat_id is None:
+        text = str(m.get("text") or m.get("caption") or "").strip()
+        doc = m.get("document") or {}
+        photo = (m.get("photo") or [{}])[-1]      # 最大那張
+        has_file = bool(doc.get("file_id") or photo.get("file_id"))
+        if (not text and not has_file) or chat_id is None:
             return
         if not self.allowed(chat_id):
             await self.send(chat_id, f"⛔ 這個聊天還沒有授權遠端操控。\n你的 chat id 是 {chat_id}，"
@@ -253,13 +325,22 @@ class TelegramBridge:
             await self.send(chat_id, "⏳ 上一個任務還在進行中，完成後再傳新的。")
             return
         self._busy.add(chat_id)
+        shown = text
         try:
+            if has_file and self.allowed(chat_id):
+                saved = await self._download_file(doc.get("file_id") or photo.get("file_id"),
+                                                   doc.get("file_name") or f"photo_{m.get('message_id', '')}.jpg")
+                if not saved:
+                    await self.send(chat_id, "⚠️ 檔案沒有收到（Telegram Bot 只能收 20MB 以內的檔案）。")
+                text = (text or "我傳了檔案給你，請看一下內容並告訴我重點。") + \
+                    (f"\n\n（使用者附上的檔案已存到：{saved}）" if saved else "")
             if self._ui_broadcast_cb:
                 await self._ui_broadcast_cb({"type": "TELEGRAM_USER_MSG", "content": text})
-            await self.send(chat_id, f"🤖 收到，正在處理：{text[:80]}")
+            await self.send(chat_id, f"🤖 收到，正在處理：{(shown or '（檔案）')[:80]}")
             await self.api("sendChatAction", {"chat_id": chat_id, "action": "typing"})
             res = await self.agent_brain.run_chat_turn(session_id=f"telegram_{chat_id}",
-                                                       user_message=f"[來自使用者 Telegram 遠端指令]: {text}")
+                                                       user_message=("[來自使用者 Telegram 遠端指令；使用者不在電腦前，"
+                                                                     f"做出來的檔案請用 send_to_phone 傳給他]: {text}"))
             reply = str(res.get("reply") or "已完成。")
             await self.send(chat_id, reply, photo_b64=res.get("screenshot_b64"))
             if self._ui_broadcast_cb:

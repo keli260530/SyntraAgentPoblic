@@ -33,8 +33,9 @@ TIMEOUT_SEC = 75.0
 # 會帶回外部資料、值得查證的工具
 RESEARCH_TOOLS = frozenset({
     "web_search", "web_fetch", "browser_extract", "browser_navigate", "web_howto", "read_app_help",
-    "research_app_howto", "read_local_file", "read_document", "read_pdf", "gmail_read_message",
-    "gdrive_search_files", "computer_read_pages", "ocr_screen", "watch_video",
+    "research_app_howto", "find_images", "read_local_file", "read_document", "read_pdf", "gmail_read_message",
+    "gdrive_search_files", "computer_read_pages", "ocr_screen", "watch_video", "find_places", "extract_products",
+    "news_search", "market_quote", "calculate",
 })
 
 SUPPORTED, CONTRADICTED, UNSUPPORTED, NO_CLAIM = "supported", "contradicted", "unsupported", "no_claim"
@@ -217,6 +218,31 @@ def _numbers_backed(seg: str, cited: List[str]) -> bool:
     return nums <= have
 
 
+# 距離、交通時間：模型最常自己估（實測寫出沒有根據的「步行 5–10 分鐘」），而且常是個位數，上面的數字檢查會漏掉
+_TRAVEL_RE = re.compile(
+    r"(步行|走路|徒步|開車|車程|騎車|搭車|捷運|公車)[^。；;\n]{0,12}\d"
+    r"|\d+(?:\.\d+)?\s*(?:[-–~～到至]\s*\d+(?:\.\d+)?\s*)?(分鐘|公里|公尺|km|min\b|mins\b|minutes|miles?)",
+    re.IGNORECASE)
+
+
+def _all_numbers(s: str) -> set:
+    s = re.sub(r"(?<=\d),(?=\d{3})", "", s or "")
+    return {m.rstrip("0").rstrip(".") if "." in m else m for m in re.findall(r"\d+(?:\.\d+)?", s)}
+
+
+def travel_claim_unbacked(seg: str, evidence_texts: List[str]) -> bool:
+    """這段在講距離或交通時間，而且裡面的數字（含個位數）在所有讀到的原文裡都找不到。"""
+    if not _TRAVEL_RE.search(seg or ""):
+        return False
+    nums = _all_numbers(seg)
+    if not nums:
+        return False
+    have: set = set()
+    for t in evidence_texts:
+        have |= _all_numbers(t)
+    return not nums <= have
+
+
 async def verify(call_llm: Callable[..., Awaitable[Dict[str, Any]]], answer: str, evidence: List[str],
                  sources: Optional[List[Dict[str, str]]] = None, user_message: str = "") -> Report:
     segs = split_segments(answer)
@@ -243,6 +269,8 @@ async def verify(call_llm: Callable[..., Awaitable[Dict[str, Any]]], answer: str
             cited = [pack[e]["text"] for e in seg.evidence] or [pack[e]["text"] for e in per_seg.get(i, [])]
             if not _numbers_backed(s, cited):   # 程式再核一次：數字必須真的出現在原文
                 seg.status, seg.note = UNSUPPORTED, "數字在原文裡找不到"
+        if seg.status != CONTRADICTED and travel_claim_unbacked(s, [c["text"] for c in chunks]):
+            seg.status, seg.note = UNSUPPORTED, "距離／交通時間沒有根據（不是工具或原文算出來的）"
         if seg.status == CONTRADICTED and not seg.fix:
             seg.note = "和原文不符"
         out.append(seg)

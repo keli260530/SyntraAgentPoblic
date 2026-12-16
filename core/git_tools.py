@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -91,7 +92,9 @@ def _run(args: List[str], cwd: str, timeout: int = _TIMEOUT) -> Tuple[int, str]:
                 "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8"})
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        p = subprocess.run([exe, "-c", "core.quotepath=false", "-c", "color.ui=false", *args], cwd=cwd, env=env,
+        # core.fsmonitor=false：不讓版本庫設定的監看程式在 git status 時被執行；protocol.ext 關閉任意指令型遠端
+        p = subprocess.run([exe, "-c", "core.quotepath=false", "-c", "color.ui=false", "-c", "core.fsmonitor=false",
+                            "-c", "protocol.ext.allow=never", *args], cwd=cwd, env=env,
                            capture_output=True, timeout=timeout, creationflags=flags, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return 124, f"git 執行超過 {timeout} 秒沒有結束（可能在等帳號登入或網路很慢）"
@@ -125,8 +128,25 @@ def _current_branch(root: str) -> str:
 
 
 def _safe_ref(name: str) -> bool:
-    """遠端／分支名稱不能以 - 開頭（會被當成參數），也不能有空白或控制字元。"""
-    return bool(name) and not name.startswith("-") and all(c.isprintable() and not c.isspace() for c in name)
+    """遠端／分支名稱不能以 - 開頭（會被當成參數），也不能有空白或控制字元。
+    也不能是 refspec：開頭 `+` 等於強制推送、含 `:` 可以刪除或改寫遠端分支，批准卡片卻只會寫「推送」。"""
+    return (bool(name) and not name.startswith(("-", "+")) and ":" not in name and ".." not in name
+            and all(c.isprintable() and not c.isspace() for c in name))
+
+
+# 版本庫自己的設定檔（.git/config）可以讓 git 在「看狀態／看差異」時執行任意程式；下載來的版本庫不可信任
+_RISKY_CONFIG_RE = re.compile(
+    r"^(core\.fsmonitor|core\.sshcommand|core\.hookspath|core\.pager|core\.editor|diff\.external|"
+    r"diff\.[^=]*\.(textconv|command)|filter\.[^=]*\.(clean|smudge|process)|merge\.[^=]*\.driver|"
+    r"credential\.helper|gpg\.program|uploadpack\.packobjectshook|include(if\.[^=]*)?\.path)=", re.I)
+
+
+def _risky_local_config(root: str) -> List[str]:
+    """列出版本庫本機設定裡會執行外部程式的項目（只讀設定檔，不會觸發任何程式）。"""
+    code, out = _run(["config", "--local", "--list"], root)
+    if code != 0:
+        return []
+    return [ln.strip() for ln in out.splitlines() if _RISKY_CONFIG_RE.match(ln.strip())][:10]
 
 
 def _sanitize(brain, text: str) -> str:
@@ -173,12 +193,24 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None) -> Tuple[str, No
     async def git(*a: str, timeout: int = _TIMEOUT) -> Tuple[int, str]:
         return await asyncio.to_thread(_run, list(a), root, timeout)
 
+    # 唯讀工具不需要批准，所以先確認這個版本庫的設定不會讓 git 去執行外部程式；有的話要使用者先同意
+    if name in ("git_status", "git_diff", "git_log"):
+        risky = await asyncio.to_thread(_risky_local_config, root)
+        if risky:
+            ok, why = await _approve(brain, name, f"Git 版本庫設定會執行外部程式：{Path(root).name}",
+                                     "這個版本庫的 .git/config 設定了讀取時會執行的外部程式（下載來的版本庫可能藏惡意指令）：\n"
+                                     + "\n".join(risky),
+                                     {"repo": root, "risky_config": risky})
+            if not ok:
+                return _dump({"ok": False, "blocked_by_security": True,
+                              "error": why or "版本庫設定會執行外部程式，使用者沒有同意", "risky_config": risky})
+
     if name == "git_status":
         code, out = await git("status", "--short", "--branch")
         return _dump({"ok": code == 0, "repo": root, "status": out or "（沒有任何修改）"})
 
     if name == "git_diff":
-        a = ["diff"]
+        a = ["diff", "--no-ext-diff", "--no-textconv"]
         if args.get("staged"):
             a.append("--cached")
         if args.get("stat_only"):

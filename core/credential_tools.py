@@ -2,7 +2,7 @@
 """
 core/credential_tools.py
 ========================
-AI 使用帳密庫的工具。AI 永遠看不到實際的帳號密碼或卡號：
+AI 使用個人資訊的工具。AI 永遠看不到實際的帳號密碼或卡號：
 
 - list_credentials：只列出使用者允許 AI 使用的項目（名稱、類型、可填欄位、適用網站／程式）。
 - fill_credential：由程式直接把值打進目標視窗「目前游標所在的輸入框」，工具結果只說填了哪個欄位。
@@ -28,12 +28,12 @@ from core import credential_vault as cv
 
 TOOL_SPECS = [
     {"name": "list_credentials",
-     "description": "需要登入網站／軟體或填寫付款、身分資料時先呼叫：列出使用者在帳密庫裡允許 AI 使用的項目"
+     "description": "需要登入網站／軟體或填寫付款、身分資料時先呼叫：列出使用者在個人資訊裡允許 AI 使用的項目"
                     "（名稱、類型、可填的欄位、適用網站或程式）。只看得到名稱，看不到實際帳號密碼或卡號。",
      "parameters": {"type": "object", "properties": {
          "query": {"type": "string", "description": "可選，用名稱、網站或類型篩選，例如 gmail、信用卡"}}}},
     {"name": "fill_credential",
-     "description": "把帳密庫某一筆的某個欄位，直接填進目標視窗目前游標所在的輸入框（你不會看到內容）。"
+     "description": "把個人資訊某一筆的某個欄位，直接填進目標視窗目前游標所在的輸入框（你不會看到內容）。"
                     "使用前先點選（ui_click 等）把游標放在正確的輸入框；一次填一個欄位，填完帳號要再點密碼欄位後再填密碼。"
                     "依使用者設定，可能會先跳出確認視窗，被拒絕時請直接告訴使用者，不要改用其他方式取得帳密。",
      "parameters": {"type": "object", "properties": {
@@ -42,6 +42,21 @@ TOOL_SPECS = [
          "hwnd": {"type": "integer", "description": "目標視窗的 hwnd（從 list_windows 取得）"}},
          "required": ["entry_id", "field", "hwnd"]}},
 ]
+TOOL_SPECS.append(
+    {"name": "get_profile_info",
+     "description": "讀取使用者在個人資訊「👤 個人基本資料」裡存的基本個資（姓名、手機、市話、電子郵件、郵遞區號、地址、英文地址、"
+                    "公司、職稱、統一編號、電子發票手機條碼、生日、性別），用來填表單、訂位、填收件人、寫信署名。"
+                    "只取這次真的需要的欄位；依使用者設定可能會先跳確認視窗。被拒絕或沒有資料時，直接問使用者，不要猜。"
+                    "拿到的個資只用在這次任務，不要存進記憶或筆記，除非使用者要求。"
+                    "密碼、信用卡、身分證字號不在這裡，那些只能用 fill_credential 代填。",
+     "parameters": {"type": "object", "properties": {
+         "fields": {"type": "array", "items": {"type": "string"},
+                    "description": "要的欄位代號，例如 [\"full_name\", \"mobile\", \"email\"]；"
+                                   "可用：full_name, english_name, nickname, mobile, phone, email, postal_code, address, "
+                                   "english_address, company, job_title, tax_id, einvoice_carrier, birthday, gender"},
+         "entry_id": {"type": "string", "description": "可選；有多筆個人資料（例如自己、家人）時指定哪一筆，id 從 list_credentials 取得"},
+         "purpose": {"type": "string", "description": "要拿來做什麼，會顯示在確認視窗，例如「填餐廳訂位表單」"}},
+         "required": ["fields", "purpose"]}})
 TOOL_NAMES = {t["name"] for t in TOOL_SPECS}
 READ_ONLY = {"list_credentials"}
 
@@ -228,7 +243,7 @@ async def _ask_approval(brain, entry: Dict[str, Any], field: str, ident: Dict[st
     needs_pin = kind in cv.PIN_REQUIRED_KINDS
     flabel = cv.field_label(kind, field)
     target = _describe_target(ident)
-    reason = (f"AI 想把帳密庫「{entry.get('label', '')}」的「{flabel}」填進：{target}\n"
+    reason = (f"AI 想把個人資訊「{entry.get('label', '')}」的「{flabel}」填進：{target}\n"
               f"原因：{why_ask}\n"
               "AI 看不到內容，會由程式直接填入目前游標所在的輸入框。"
               + ("\n⚠️ 這是信用卡資料，需要輸入 PIN 才會放行。" if needs_pin else ""))
@@ -253,7 +268,7 @@ async def _fill(brain, args: Dict[str, Any], vault: cv.CredentialVault) -> Dict[
     entry = vault.get_entry(entry_id) if entry_id else None
     policy = cv.clamp_policy(entry.get("kind", ""), entry.get("ai_policy", "deny")) if entry else "deny"
     if entry is None or policy == "deny":
-        return {"ok": False, "error": "帳密庫裡沒有這筆可用的資料（可能不存在，或使用者不允許 AI 使用）。"
+        return {"ok": False, "error": "個人資訊裡沒有這筆可用的資料（可能不存在，或使用者不允許 AI 使用）。"
                                       "請直接告訴使用者，不要嘗試用其他方式取得帳密。"}
     kind = entry.get("kind", "")
     if field not in (entry.get("fields") or {}):
@@ -300,6 +315,17 @@ async def _fill(brain, args: Dict[str, Any], vault: cv.CredentialVault) -> Dict[
             return {"ok": False, "blocked_by_user": True,
                     "message": (msg or "使用者沒有同意") + "。請直接告訴使用者，不要嘗試用其他方式取得帳密。"}
 
+    # 3.5 等待批准期間視窗可能換了分頁、被導到別的網站：填入前重新讀一次，網站／程式不同就不填
+    ident_now = await asyncio.to_thread(window_identity, hwnd)
+    changed = (
+        str(ident_now.get("pid") or "") != str(ident.get("pid") or "")
+        or (ident_now.get("host") or "") != (ident.get("host") or "")
+        or (bool(ident.get("url")) and not ident_now.get("url"))
+    )
+    if changed:
+        return {"ok": False, "error": (f"目標視窗在確認期間變了（原本：{_describe_target(ident)}，現在："
+                                       f"{_describe_target(ident_now)}），為了安全沒有填入。請重新確認要填的網站後再試。")}
+
     # 4. 填入（值只在這個函式裡出現，不寫進任何結果或紀錄）
     value = str((entry.get("fields") or {}).get(field) or "")
     ok, err = await asyncio.to_thread(_type_secret_sync, hwnd, int(ident.get("pid") or 0), value)
@@ -314,6 +340,63 @@ async def _fill(brain, args: Dict[str, Any], vault: cv.CredentialVault) -> Dict[
         pass
     return {"ok": True, "filled": cv.field_label(kind, field), "entry": entry.get("label", ""), "target": target,
             "note": "已由程式直接填入，內容不會顯示。"}
+
+
+async def _get_profile(brain, args: Dict[str, Any], vault: cv.CredentialVault) -> Dict[str, Any]:
+    want = args.get("fields") or []
+    if isinstance(want, str):
+        want = [w.strip() for w in want.replace("，", ",").split(",")]
+    valid = [k for k, _l, _s in cv.field_defs("profile")]
+    want = [w for w in (str(x).strip() for x in want) if w in valid]
+    if not want:
+        return {"ok": False, "error": f"請指定要的欄位，可用：{', '.join(valid)}"}
+    purpose = str(args.get("purpose") or "").strip()[:200] or "（AI 沒有說明用途）"
+    entry_id = str(args.get("entry_id") or "").strip()
+    candidates = [e for e in vault.ai_visible_entries() if e["kind"] in cv.READABLE_KINDS]
+    if entry_id:
+        candidates = [e for e in candidates if e["id"] == entry_id]
+    if not candidates:
+        return {"ok": False, "no_profile": True,
+                "message": "個人資訊裡沒有允許 AI 使用的「👤 個人基本資料」。請直接問使用者需要的資料，"
+                           "或請他到「設定 → 🔐 個人資訊」新增一筆個人基本資料並開啟 AI 使用權限。"}
+    if len(candidates) > 1 and not entry_id:
+        return {"ok": False, "need_choice": True,
+                "profiles": [{"id": e["id"], "label": e["label"]} for e in candidates],
+                "message": "有多筆個人資料，請問使用者要用哪一筆，再帶 entry_id 呼叫。"}
+    entry = vault.get_entry(candidates[0]["id"]) or {}
+    fields = entry.get("fields") or {}
+    have = [w for w in want if w in fields]
+    missing = [cv.field_label("profile", w) for w in want if w not in fields]
+    if not have:
+        return {"ok": False, "missing": missing, "message": "這筆個人資料沒有填這些欄位，請直接問使用者。"}
+    policy = cv.clamp_policy("profile", entry.get("ai_policy", "deny"))
+    if policy == "ask":
+        sec = getattr(brain, "security_guard", None) if brain else None
+        if sec is None or not hasattr(sec, "request_user_approval"):
+            return {"ok": False, "error": "沒有可用的確認視窗，無法取得您的同意。"}
+        labels = "、".join(cv.field_label("profile", w) for w in have)
+        ok, msg = await sec.request_user_approval(
+            risk_level="HIGH_RISK",
+            title=f"讀取個人資料：{entry.get('label', '')}",
+            reason=(f"AI 想讀取「{entry.get('label', '')}」的：{labels}\n用途：{purpose}\n"
+                    "同意後 AI 會看到這些內容，並傳給你目前使用的模型服務商（本機模型則不會離開電腦）。"),
+            action_payload={"action": "get_profile_info", "entry_id": entry.get("id"), "fields": have},
+            details={"kind": "credential_use", "what": f"讀取個人資料（{labels}）", "why": purpose, "risky": True},
+        )
+        if not ok:
+            return {"ok": False, "blocked_by_user": True,
+                    "message": (msg or "使用者沒有同意") + "。請直接問使用者，不要用其他方式取得。"}
+    try:
+        vault.record_use(entry["id"], f"AI 讀取：{purpose}"[:120])
+    except Exception:
+        pass
+    out = {"ok": True, "profile": entry.get("label", ""),
+           "info": {w: fields[w] for w in have},
+           "labels": {w: cv.field_label("profile", w) for w in have},
+           "note": "只用在這次任務；不要存進記憶或筆記，除非使用者要求。"}
+    if missing:
+        out["missing"] = missing
+    return out
 
 
 async def run_tool(name: str, args: Dict[str, Any], brain=None,
@@ -333,11 +416,13 @@ async def run_tool(name: str, args: Dict[str, Any], brain=None,
                 e["ai_policy_label"] = cv.POLICY_LABELS.get(e["ai_policy"], e["ai_policy"])
             if not items:
                 return _dump({"ok": True, "credentials": [],
-                              "message": "帳密庫裡沒有允許 AI 使用的項目。若需要，請使用者到「設定 → 🔑 帳密庫」新增並開啟 AI 使用權限；"
+                              "message": "個人資訊裡沒有允許 AI 使用的項目。若需要，請使用者到「設定 → 🔐 個人資訊」新增並開啟 AI 使用權限；"
                                          "不要請使用者在對話裡直接提供密碼或卡號。"})
             return _dump({"ok": True, "credentials": items})
         if name == "fill_credential":
             return _dump(await _fill(brain, args or {}, vault))
+        if name == "get_profile_info":
+            return _dump(await _get_profile(brain, args or {}, vault))
         return _dump({"ok": False, "error": f"未知工具：{name}"})
     except cv.VaultError as e:
-        return _dump({"ok": False, "error": f"帳密庫無法使用：{e}"})
+        return _dump({"ok": False, "error": f"個人資訊無法使用：{e}"})

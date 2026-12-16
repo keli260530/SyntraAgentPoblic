@@ -28,6 +28,8 @@ if not defined PY_CMD (
         winget install -e --id Python.Python.3.11 --scope user --accept-package-agreements --accept-source-agreements
         set "PATH=%LOCALAPPDATA%\Programs\Python\Python311;%LOCALAPPDATA%\Programs\Python\Python311\Scripts;%PATH%"
         call :find_python
+        REM 記錄 Python 是由這裡自動安裝的，解除安裝時可選擇一併移除
+        if defined PY_CMD (echo Python.Python.3.11)>"%~dp0.syntra_installed_python"
     )
 )
 
@@ -78,9 +80,21 @@ REM 5. 建立桌面單一捷徑 (Syntra.lnk) 與開始功能表捷徑
 echo [4/4] 正在建立桌面單一捷徑與開始功能表圖示...
 "%VENV_PY%" "%~dp0scripts\setup_startup_and_shortcut.py" --no-autostart >nul 2>&1
 
+REM 6. 註冊到 Windows「設定 → 應用程式」，可從那裡圖形化解除安裝（或雙擊 解除安裝_Syntra.bat）
+for %%I in ("%~dp0.") do set "PROJ=%%~fI"
+set "UNREG=HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Syntra.Source"
+reg add "%UNREG%" /v DisplayName /t REG_SZ /d "Syntra Agent（一鍵安裝版）" /f >nul 2>&1
+reg add "%UNREG%" /v Publisher /t REG_SZ /d "Syntra Contributors (MIT)" /f >nul 2>&1
+reg add "%UNREG%" /v InstallLocation /t REG_SZ /d "%PROJ%" /f >nul 2>&1
+reg add "%UNREG%" /v DisplayIcon /t REG_SZ /d "%PROJ%\assets\syntra_icon.ico" /f >nul 2>&1
+reg add "%UNREG%" /v UninstallString /t REG_SZ /d "\"%PROJ%\解除安裝_Syntra.bat\"" /f >nul 2>&1
+reg add "%UNREG%" /v NoModify /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "%UNREG%" /v NoRepair /t REG_DWORD /d 1 /f >nul 2>&1
+
 echo.
 echo ==============================================================
 echo   安裝完成！桌面已建立單一「Syntra」捷徑，正在啟動 Syntra...
+echo   日後要移除：Windows「設定 → 應用程式」或雙擊 解除安裝_Syntra.bat
 echo ==============================================================
 start "" "%VENV_PYW%" "%~dp0desktop_app.py"
 exit /b 0

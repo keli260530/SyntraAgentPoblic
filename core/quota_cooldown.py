@@ -208,8 +208,13 @@ def is_free_model(full_id: str) -> bool:
     return mid.endswith(":free") or mid.endswith("/free")
 
 
+# HTTP 402 的標準狀態文字，每個 402 都可能帶；它本身不代表「帳號沒餘額」，不能拿來判斷
+_STATUS_PHRASE_RE = re.compile(r"payment\s+required", re.I)
+
+
 def is_no_balance(status: int, error_text: str = "") -> bool:
-    return status == 402 and bool(NO_BALANCE_RE.search(error_text or ""))
+    text = _STATUS_PHRASE_RE.sub(" ", error_text or "")
+    return status == 402 and bool(NO_BALANCE_RE.search(text))
 
 
 def is_quota_error(status: int, error_text: str = "") -> bool:
@@ -371,7 +376,9 @@ def clear(full_id: str) -> None:
         keys.append(full_id.split(":", 1)[0] + PAID_SCOPE)
     with _LOCK:
         data = _load()
-        if any(data["entries"].pop(k, None) for k in keys):
+        # 不能用 any()：它找到第一筆就停，後面的服務商／付費帳號暫停會漏清
+        removed = [data["entries"].pop(k, None) for k in keys]
+        if any(r is not None for r in removed):
             _save(data)
 
 

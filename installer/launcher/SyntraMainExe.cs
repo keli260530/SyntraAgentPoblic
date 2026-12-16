@@ -7,7 +7,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Syntra 星樞 桌面協作平台")]
 [assembly: AssemblyProduct("Syntra Agent")]
-[assembly: AssemblyVersion("2.5.0.0")]
+[assembly: AssemblyVersion("1.0.0.0")]
 
 internal static class SyntraApp
 {

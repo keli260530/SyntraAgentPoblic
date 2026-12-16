@@ -5,6 +5,7 @@ httpx>=0.27.0
 beautifulsoup4>=4.12.0
 pillow>=10.0.0
 pypdf>=4.0.0  # 整理檔案時讀 PDF 內容（core/smart_file_organizer.py）
+python-pptx>=1.0.0  # 產生 PowerPoint 簡報（core/pptx_writer.py）
 numpy>=1.26.0
 psutil>=5.9.0
 pydantic>=2.6.0

@@ -58,6 +58,7 @@ class CanvasModel:
     agent_menu_extra: Callable[[str, QMenu], Callable[[object], bool]] = field(default=lambda a, m: (lambda act: False))
     pick_model: Callable[[str, QPoint], None] = field(default=lambda a, p: None)
     moved: Callable[[], None] = field(default=lambda: None)
+    run_note: Callable[[str], None] = field(default=lambda t: None)   # 便利貼「▶ 交給團隊執行」
 
 
 _STATUS = {"RUNNING": ("⏳ 執行中", "#fbbf24"), "DONE": ("✅ 完成", "#4ade80"),
@@ -423,10 +424,14 @@ class ToolCard(_Card):
 
     def contextMenuEvent(self, e):
         menu = QMenu()
+        d = next((t for t in self.view.model.tools() if t.get("id") == self.node_id), {})
+        a_run = menu.addAction("▶ 交給團隊執行（連著的代理分工完成）") if d.get("kind") == "note" else None
         a_edit = menu.addAction("✏️ 編輯內容…")
         a_del = menu.addAction("🗑 刪除這個工具")
         chosen = menu.exec_(e.screenPos())
-        if chosen is a_edit:
+        if a_run is not None and chosen is a_run:
+            self.view.model.run_note(self.node_id)
+        elif chosen is a_edit:
             self.view.model.edit_tool(self.node_id)
         elif chosen is a_del:
             self.view.model.remove_tool(self.node_id)

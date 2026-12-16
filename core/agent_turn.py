@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+from urllib.parse import urlparse
 import os
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -28,7 +30,10 @@ from .tool_schemas import READ_ONLY_TOOLS, build_tool_specs
 # 不再寫死固定輪數上限：只要持續有進度即可執行到自然完成；
 # 若卡住超過 2 分鐘無動靜則自動重試一次（皆可由環境變數動態調整）。
 MAX_ROUNDS: Optional[int] = None
-DEFAULT_STALL_TIMEOUT_SEC = float(os.environ.get("SYNTRA_STALL_TIMEOUT_SEC", "120"))
+# 模型完全沒有回應多久才算卡住（有在吐字／呼叫工具就不算）：一般文書 5 分鐘、產生圖片 10 分鐘、影片 15 分鐘。
+# 困難任務模型常想很久，不能太早判定卡住（使用者明確要求，2026-12-15）
+DEFAULT_STALL_TIMEOUT_SEC = float(os.environ.get("SYNTRA_STALL_TIMEOUT_SEC", "300"))
+MEDIA_STALL_SEC = {"image": 600.0, "video": 900.0}
 DEFAULT_MAX_STALL_RETRIES = int(os.environ.get("SYNTRA_STALL_RETRIES", "1"))
 DEFAULT_NO_PROGRESS_ROUNDS = int(os.environ.get("SYNTRA_NO_PROGRESS_ROUNDS", "4"))
 TOKEN_FLUSH_SECONDS = 0.04
@@ -77,6 +82,8 @@ def is_local_model(model_full_id: Optional[str]) -> bool:
 
 
 _AUTO_MODEL_IDS = ("", "auto", "auto_router", "default")
+# 這些開頭的訊息是代理之間轉來的（不是使用者直接下的任務）
+_TEAM_RELAYED_PREFIXES = ("[來自 ", "[使用者把便利貼", "[你是 ", "[你正在和代理", "「", "【多代理", "[審查", "[臨時組長]", "[接手工作]")
 
 
 def likely_local_model(brain, model_full_id: Optional[str], difficulty: str) -> bool:
@@ -258,7 +265,8 @@ _PROMISE_RE = _re.compile(
     _re.IGNORECASE,
 )
 # 這些語氣代表是在提議／詢問使用者，而不是自己要去做
-_OFFER_RE = _re.compile(r"如果|若您|若你|若需要|需要的話|是否|要不要|可以嗎|好嗎|嗎[。！!]?\s*$|[?？]\s*$|if you")
+_OFFER_RE = _re.compile(r"如果|若您|若你|若需要|需要的話|是否|要不要|可以嗎|好嗎|嗎[。！!]?\s*$|[?？]\s*$|if you"
+                       r"|建議您|建議你|建議|請您|請你|您可以|你可以|您可|自行|直接前往|前往.{0,8}(確認|查看)")   # 建議使用者自己做，不是 AI 要做
 # 已經做完的描述（「現在我已經存好了」）不算
 _DONE_RE = _re.compile(r"(我|都|皆|均)已|已經|已(完成|儲存|存好|建立|寫入)|完成了|做好了|存好了|好了[。！!]?$|\b(done|finished|saved)\b", _re.IGNORECASE)
 MAX_PROMISE_NUDGES = int(os.environ.get("SYNTRA_PROMISE_NUDGES", "2"))
@@ -489,10 +497,93 @@ def _changes_world(name: str, args: Dict[str, Any], read_only: bool) -> bool:
             or name.startswith(("browser_", "office_", "ghost_", "computer_")) or name.endswith("_file"))
 
 
+_FILE_WRITE_TOOLS = ("write_text_file", "edit_word_document")
+_BROKEN_RE = _re.compile(r"#N/A|#REF|#VALUE|#DIV|#NAME|#NUM|循環參照|引用到自己|空白格|不存在|算不出|全是 0|找不到|錯誤")
+MAX_FILE_WARNING_NUDGES = 2
+
+
+def _note_images(turn_state: Dict[str, Any], name: str, args: Dict[str, Any], out: str) -> None:
+    """find_images 找到的圖，和簡報／Word 實際用了幾張：找了一堆卻只放一兩張、其他頁全是文字 → 最後提醒一次。"""
+    if name == "find_images" and out:
+        for m in re.findall(r'"path":\s*"([^"]+)"', out):
+            turn_state.setdefault("found_images", []).append(m.replace("\\\\", "\\"))
+        return
+    if name != "write_text_file":
+        return
+    path = str(args.get("path") or "")
+    if not path.lower().endswith((".pptx", ".docx")) or not turn_state.get("found_images"):
+        return
+    content = str(args.get("content") or "")
+    norm = lambda x: x.replace("/", "\\").lower()
+    used = {f for f in turn_state["found_images"] if norm(f) in norm(content)}
+    pages = max(1, content.count("\n---") + 1) if path.lower().endswith(".pptx") else 0
+    unused = [f for f in dict.fromkeys(turn_state["found_images"]) if f not in used]
+    want = min(4, max(2, pages // 2)) if pages else 2
+    if unused and len(used) < want:
+        turn_state["image_gap"] = {"path": path, "used": len(used), "unused": unused[:6], "want": want}
+    else:
+        turn_state.pop("image_gap", None)
+
+
+def _image_gap_nudge(turn_state: Optional[Dict[str, Any]]) -> Optional[str]:
+    if turn_state is None or turn_state.get("image_gap_nudged") or not turn_state.get("image_gap"):
+        return None
+    g = turn_state["image_gap"]
+    turn_state["image_gap_nudged"] = True
+    return (f"（系統檢查：你用 find_images 找到的圖片還有 {len(g['unused'])} 張沒用，{os.path.basename(g['path'])} 只放了 {g['used']} 張。"
+            f"如果使用者要圖文並茂，請把合適的照片分配到不同頁（大約 {g['want']} 張以上，配合 split／滿版照片版型），"
+            "照片來源寫進該頁 Note:，用 overwrite=true 重寫；先看圖片 title 確認內容相符，不相符的不要用。沒用的圖："
+            + "；".join(g["unused"]) + "）")
+
+
+def _note_file_warnings(turn_state: Dict[str, Any], name: str, args: Dict[str, Any], out: str) -> None:
+    """寫檔工具回報的「檔案內容有問題」提醒（公式錯誤、循環參照、圖表空白…）：記到最後一次寫同一個檔為止。"""
+    try:
+        _note_images(turn_state, name, args, out)
+    except Exception:
+        pass
+    if name not in _FILE_WRITE_TOOLS or not out or not out.lstrip().startswith("{"):
+        return
+    try:
+        data = json.loads(out)
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    path = str(data.get("path") or args.get("path") or "")
+    if not path:
+        return
+    pend = turn_state.setdefault("file_warnings", {})
+    # 只盯「打開會看到錯誤」的問題（公式錯誤、循環參照、空白圖表…）；版面建議之類的提示不催
+    warns = [str(w) for w in (data.get("warnings") or []) if w and not str(w).startswith(("已自動", "公式裡的工作表"))
+             and _BROKEN_RE.search(str(w))]
+    if data.get("ok") is not False and warns:
+        pend[path] = warns[:5]
+    else:
+        pend.pop(path, None)
+
+
+def _file_warning_nudge(turn_state: Optional[Dict[str, Any]]) -> Optional[str]:
+    """要回報了，但剛寫的檔案還有系統檢查出的問題沒修 → 提醒一次（每輪最多 MAX_FILE_WARNING_NUDGES 次）。"""
+    if turn_state is None:
+        return None
+    pend = turn_state.get("file_warnings") or {}
+    if not pend or int(turn_state.get("file_warning_nudges", 0)) >= MAX_FILE_WARNING_NUDGES:
+        return None
+    turn_state["file_warning_nudges"] = int(turn_state.get("file_warning_nudges", 0)) + 1
+    lines = []
+    for path, ws in list(pend.items())[:3]:
+        lines.append(f"- {path}：" + "；".join(w[:300] for w in ws[:3]))
+    return ("（系統檢查：你寫出的檔案還有系統檢查出的問題沒處理，使用者打開會看到錯誤：\n" + "\n".join(lines) +
+            "\n請照提醒修正後用 overwrite=true 重寫（工作表名稱、儲存格位置要以工具回傳的實際結果為準）；"
+            "確定不是問題的話，回覆時要跟使用者說明原因。）")
+
+
 def _note_verification(turn_state: Optional[Dict[str, Any]], name: str, args: Dict[str, Any],
                        read_only: bool, failed: bool, out: str = "") -> None:
     if turn_state is None:
         return
+    _note_file_warnings(turn_state, name, args, out)
     if name == "browser_close":
         return   # 收尾動作，沒有結果要確認（否則模型會重開網頁再做一遍）
     if name.startswith("browser_") and '"page_text_after"' in (out or "") and not failed:
@@ -550,15 +641,81 @@ def _cap_tools(specs: List[Dict[str, Any]], prefer: List[Any], limit: int = MAX_
 
     def name(s: Dict[str, Any]) -> str:
         return (s.get("function") or s).get("name") or ""
-    want = {str(p) for p in prefer if p}
-    first = [s for s in specs if name(s) in want]
-    rest = [s for s in specs if name(s) not in want]
+    # 依 prefer 的先後排（不是照原清單順序）：prefer 本身就可能超過上限（語意排序會列出幾乎所有工具），
+    # 照原順序排的話，接在清單最後面的團隊／排程工具即使被點名優先也會被刪掉
+    rank: Dict[str, int] = {}
+    for i, p in enumerate(prefer):
+        if p and str(p) not in rank:
+            rank[str(p)] = i
+    first = sorted((s for s in specs if name(s) in rank), key=lambda s: rank[name(s)])
+    rest = [s for s in specs if name(s) not in rank]
     # 優先的排前面：服務商單次請求上限更小時（見 agent_brain.fit_request_to_limit）會再從後面刪，才不會刪到要用的
     return (first + rest)[:limit]
 
 
 SEARCH_STREAK_HINT_AT = 5  # 連續搜尋幾次都沒打開任何網頁就提醒（之後每 3 次再提醒）
-_PAGE_OPEN_TOOLS = {"web_fetch", "browser_navigate", "browser_extract", "browser_click", "open_url_for_user"}
+_PAGE_OPEN_TOOLS = {"web_fetch", "browser_navigate", "browser_extract", "browser_click", "open_url_for_user", "extract_products",
+                    "news_search", "market_quote"}
+
+
+def _guessed_place(turn_state: Optional[Dict[str, Any]], args: Dict[str, Any]) -> bool:
+    """定位失敗後，find_places 的地點必須是使用者這次訊息裡講的（或給了座標）；否則就是模型在猜。"""
+    if not turn_state or not turn_state.get("location_failed"):
+        return False
+    if args.get("latitude") is not None and args.get("longitude") is not None:
+        return False
+    near = _re.sub(r"\s+", "", str(args.get("near") or ""))
+    msg = _re.sub(r"\s+", "", str(turn_state.get("user_message") or ""))
+    if not near:
+        return False   # 沒給地點：工具自己會回「需要位置」
+    return near not in msg
+
+
+def _trace_event(rec: Dict[str, Any]) -> None:
+    """只在設了 SYNTRA_TRACE_FILE 時用：記一筆除錯紀錄（附時間，卡住時看得出卡在哪一步）。"""
+    path = os.environ.get("SYNTRA_TRACE_FILE")
+    if not path:
+        return
+    try:
+        rec = {"t": time.strftime("%H:%M:%S"), **rec}
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+    except Exception:
+        pass
+
+
+class _TraceHistory(list):
+    """只在設了 SYNTRA_TRACE_FILE 時用：對話歷史每加一則就記到檔案（看系統提醒、模型中間回答）。"""
+
+    def append(self, item):
+        super().append(item)
+        try:
+            if isinstance(item, dict) and item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str):
+                _trace_event({"msg": item["role"], "text": item["content"][:3000]})
+        except Exception:
+            pass
+
+
+_PRICE_HINT_RE = re.compile(r"(?:NT\$|＄|\$)\s*[0-9][0-9,]{2,}|[0-9][0-9,]{2,}\s*元")
+_SHOP_INTENT_RE = re.compile(r"比價|最便宜|售價|價格|多少錢|價錢|哪家便宜|price", re.I)
+
+
+def _price_page_hint(turn_state: Optional[Dict[str, Any]], tool: str, args: Dict[str, Any], out: str,
+                     user_message: str = "") -> str:
+    """讀網頁文字的工具讀到一堆價格、使用者又在問價格：網頁上常混著推薦商品的價格，模型自己挑容易抓錯。
+    提醒它改用 extract_products（程式依網站的商品資料讀售價與庫存）。每輪只提醒一次。"""
+    if tool not in ("web_fetch", "browser_extract", "browser_navigate") or not isinstance(out, str):
+        return out
+    if turn_state is None or turn_state.get("price_hint_done") or not _SHOP_INTENT_RE.search(user_message or ""):
+        return out
+    if len(_PRICE_HINT_RE.findall(out)) < 3:
+        return out
+    turn_state["price_hint_done"] = True
+    url = str((args or {}).get("url") or "")
+    return out + ("\n\n【系統提醒】這頁有很多價格（常混著推薦商品、加購品的價格）。比價請改用 extract_products"
+                  + (f"（url=\"{url}\"）" if url else "")
+                  + " 讀：它照網站標的商品資料回傳名稱、售價、原價、有貨／缺貨。表格的價格、連結、庫存一律用它回傳的值；"
+                  "缺貨、預購或型號規格不同（Lite／For Mac／企業版）的不能拿來當最便宜。")
 
 
 def _search_streak_hint(turn_state: Optional[Dict[str, Any]], tool: str, out: str) -> str:
@@ -592,6 +749,8 @@ def _give_up_nudge(turn_state: Optional[Dict[str, Any]], text: str, tool_steps: 
     used = {str(s.get("tool") or "") for s in tool_steps or [] if s.get("tool") and not s.get("failed")}
     if used & _LOCAL_DATA_TOOLS:
         return None   # 答案來自本機檔案／文件（找不到可能是真的沒有）：這裡的上網提醒不適用
+    if "extract_products" in used:
+        return None   # 已經用各家網站自己的搜尋讀過：說「這家沒有這款」是實話，比價結果另有 _compare_answer_check 把關
     opened_pages = bool(used & (_WEB_READ_TOOLS | {"open_url_for_user", "ocr_screen", "inspect_accessibility_tree"}))
     turn_state["give_up_nudged"] = int(turn_state.get("give_up_nudged", 0)) + 1
     escalated = ""
@@ -629,7 +788,24 @@ def _norm_num(s: str) -> str:
 def _unsourced_numbers(text: str, evidence: List[str], user_message: str = "") -> List[str]:
     """回覆裡出現、但這一輪讀到的內容和使用者的話裡都找不到的數字。"""
     pool = _re.sub(r"(?<=\d),(?=\d{3})", "", "\n".join(evidence) + "\n" + (user_message or ""))
-    have = {_norm_num(m) for m in _re.findall(r"\d+(?:\.\d+)?", pool)}
+    raw = _re.findall(r"\d+(?:\.\d+)?", pool)
+    have = {_norm_num(m) for m in raw}
+    # 工具算出 30315.1361…，回覆寫「30,315」「約 291 萬」都是同一個數字：四捨五入、換成萬／億／千／百萬也算有出處
+    for m in raw[:5000]:
+        try:
+            v = float(m)
+        except ValueError:
+            continue
+        if v < 10 and "." not in m:
+            continue
+        for scale in (1, 1e3, 1e4, 1e6, 1e8):
+            x = v / scale
+            if x < 1 and scale > 1:
+                break
+            for nd in (0, 1, 2):
+                have.add(_norm_num(f"{round(x, nd):.{nd}f}"))
+            if scale == 1:
+                have.add(str(int(x)))          # 無條件捨去（30315.9 寫成 30315）
     out = []
     for m in _FACT_NUM_RE.findall(text or ""):
         n = _norm_num(m)
@@ -638,6 +814,160 @@ def _unsourced_numbers(text: str, evidence: List[str], user_message: str = "") -
         if n not in have and m not in out:
             out.append(m)
     return out
+
+
+_COMPARE_RE = re.compile(r"比價|比較.{0,12}(價|售價)|哪家.{0,6}便宜|最便宜|價格比較|compare\s+prices?", re.I)
+
+
+_VARIANT_WORDS_RE = re.compile(r"lite|for\s*mac|企業版|b2b|盒損|福利品|整新|二手|combo|鍵鼠組", re.I)
+
+
+def _px_read_facts(outs: List[str], stock: Optional[Dict[str, str]] = None) -> Tuple[set, set]:
+    """從 extract_products 的輸出取出「同一款」商品的價格和讀過的網站（配件、別的版本的價格不算）。
+    stock 有給時，順便記下每個價格對應的庫存狀態（價格 → 有貨／缺貨／看不出來）。"""
+    prices, hosts = set(), set()
+
+    def take(prods):
+        for p in prods or []:
+            if not isinstance(p, dict):
+                continue
+            if p.get("url"):
+                hosts.add(urlparse(str(p["url"])).netloc.lower().removeprefix("www."))
+            if p.get("different_version"):
+                continue
+            for k in ("price", "original_price", "price_on_product_page"):
+                if isinstance(p.get(k), (int, float)) and p[k]:
+                    prices.add(str(int(p[k])))
+            if p.get("price_range"):
+                prices.update(re.findall(r"\d+", str(p["price_range"])))
+            if stock is not None and p.get("price_range"):
+                stock.setdefault("__ranges__", "")
+                stock["__ranges__"] += f" {p['price_range']}"
+            if stock is not None and isinstance(p.get("price"), (int, float)) and p["price"]:
+                a = str(p.get("availability") or "")
+                v = "有貨" if a.startswith("有貨") else ("缺貨" if re.search(r"缺貨|預購|停售", a) else "看不出來")
+                k = str(int(p["price"]))
+                if stock.get(k) != "有貨":
+                    stock[k] = v
+
+    for out in outs or []:
+        try:
+            o = json.loads(str(out).split("\n\n【")[0])
+        except Exception:
+            prices.update(m.replace(",", "") for m in re.findall(r'"(?:price|original_price)":\s*(\d+)', str(out)))
+            continue
+        if o.get("url"):
+            hosts.add(urlparse(str(o["url"])).netloc.lower().removeprefix("www."))
+        take(o.get("products"))
+        ss = o.get("same_site_search") or {}
+        take(ss.get("products"))
+        if isinstance(ss.get("cheapest_available"), dict):
+            take([ss["cheapest_available"]])
+    return prices, hosts
+
+
+def _answer_prices(text: str) -> List[str]:
+    """回答裡的價格：$2,990、2,990 元，還有比價表格欄位裡單獨的 2,990（模型常省略 $）。"""
+    found = [m.strip() for m in _PRICE_HINT_RE.findall(text or "")]
+    for line in (text or "").splitlines():
+        if line.count("|") >= 3:
+            for cell in line.split("|"):
+                c = re.sub(r"[*_`\s]|NT|\$|＄|元|（.*?）|\(.*?\)", "", cell)
+                num = r"(?:\d{1,3}(?:,\d{3})+|\d{3,6})"
+                if re.fullmatch(num, c):
+                    found.append(c)
+                elif re.fullmatch(rf"{num}[~～\-－]{num}", c):   # 價格區間 119~179
+                    found.extend(re.split(r"[~～\-－]", c))
+    return list(dict.fromkeys(found))
+
+
+def _compare_answer_check(turn_state: Dict[str, Any], text: str, user_message: str) -> Optional[str]:
+    """比價回答的價格要是 extract_products 讀到的同一款商品價格；連結要是讀過的那幾家；
+    出現使用者沒要的版本（Lite、企業版…）要講清楚。擋一次。"""
+    if turn_state.get("compare_checked"):
+        return None
+    outs = turn_state.get("px_out") or []
+    stock: Dict[str, str] = {}
+    have, hosts = _px_read_facts(outs, stock)
+    wrong_stock = []   # 表格寫「有貨」，但工具讀到那個價格的庫存是缺貨或看不出來
+    for line in (text or "").splitlines():
+        if line.count("|") >= 3 and re.search(r"有貨|有現貨|現貨", line) and not re.search(r"未標示|看不出|不確定|未特別|缺貨", line):
+            nums = [re.sub(r"[^\d]", "", c) for c in _answer_prices(line)]
+            if not nums and "沒標價" not in wrong_stock and outs:
+                wrong_stock.append("沒標價")   # 沒有價格的那一列卻寫有貨：工具沒讀到可買的價格就不能說有貨
+            for v in nums:
+                if v in stock and v != "__ranges__" and stock[v] != "有貨" and v not in wrong_stock:
+                    wrong_stock.append(v)
+    said = []
+    if outs:
+        for m in _answer_prices(text):
+            v = re.sub(r"[^\d]", "", m)
+            if v and int(v) >= 100 and v not in have and m not in said:
+                said.append(m)
+    bad_links = []
+    if hosts:
+        for u in re.findall(r"https?://[^\s)\]>|]+", text or ""):
+            h = urlparse(u).netloc.lower().removeprefix("www.")
+            if h and not any(h == x or h.endswith("." + x) or x.endswith("." + h) for x in hosts) and h not in bad_links:
+                bad_links.append(h)
+    variants = sorted({w.group(0) for w in _VARIANT_WORDS_RE.finditer(text or "")
+                       if w.group(0).lower() not in (user_message or "").lower()})
+    ranges_missing = []   # 工具說是價格區間（依規格不同），回答卻只寫最低價
+    for rg in (stock.get("__ranges__") or "").split():
+        lo, hi = rg.split("~")
+        t = (text or "").replace(",", "")
+        if re.search(rf"(?<!\d){lo}(?!\d)", t) and not re.search(rf"(?<!\d){hi}(?!\d)", t):
+            ranges_missing.append(rg)
+    if not said and not variants and not bad_links and not wrong_stock and not ranges_missing:
+        return None
+    turn_state["compare_checked"] = True
+    parts = []
+    if said:
+        parts.append(f"價格 {'、'.join(said[:5])} 不是 extract_products 讀到的同款商品價格（可能來自搜尋摘要、比價網或別的型號），"
+                     "請換成工具回傳的價格；讀不到、沒標價或缺貨就照實寫，不要用其他來源補")
+    if wrong_stock:
+        nums_ws = [v for v in wrong_stock if v != "沒標價"]
+        if nums_ws:
+            parts.append(f"價格 {'、'.join(nums_ws[:4])} 那幾列寫了有貨，但工具讀到的是"
+                         f"{'、'.join(sorted({stock[v] for v in nums_ws}))}：缺貨就寫缺貨，看不出來就寫「頁面未標示」，不要寫有貨")
+        if "沒標價" in wrong_stock:
+            parts.append("有幾列沒有價格卻寫了有貨：工具沒讀到可買的價格，庫存就寫「頁面未標示」或照工具寫缺貨；"
+                         "工具在那家只搜到配件的，就寫「搜不到商品本體」")
+    if ranges_missing:
+        parts.append(f"價格 {'、'.join(r.split('~')[0] for r in ranges_missing)} 其實是價格區間 {'、'.join(ranges_missing)}"
+                     "（依規格／口味不同，最低價不一定是使用者要的那一種）：表格要寫區間，結論也要說明")
+    if bad_links:
+        parts.append(f"連結 {'、'.join(bad_links[:3])} 不是讀過的購物網站商品頁，請換成工具回傳的商品網址")
+    if variants:
+        parts.append(f"回答裡有使用者沒要的版本（{'、'.join(variants)}）：同一家有同款就改用同款；沒有就在表格明寫「只有 {variants[0]} 版，不是同一款」，不能拿來比最便宜")
+    return "（系統檢查比價結果：" + "；".join(parts) + "。改好再回答。）"
+
+
+def _compare_search_hint(turn_state: Optional[Dict[str, Any]], tool: str, args: Dict[str, Any], out: str,
+                         user_message: str) -> str:
+    """比價時模型去 web_search 找商品頁（常加 site:、引號、OR、型號代碼，很難搜到）→ 提醒直接給首頁。每輪一次。"""
+    if tool != "web_search" or not isinstance(turn_state, dict) or turn_state.get("compare_search_hinted") \
+            or not _COMPARE_RE.search(user_message or ""):
+        return out
+    turn_state["compare_search_hinted"] = True
+    return (str(out) + "\n\n（系統提示：比價不用先搜尋商品頁。每家網站直接呼叫 extract_products(url=那家網站首頁，"
+            "例如 https://24h.pchome.com.tw/ 、https://www.momoshop.com.tw/ 、https://tw.buy.yahoo.com/ ，query=商品名)，"
+            "工具會用網站自己的搜尋找出同款、有貨、最便宜的。不要再用 site:、引號、OR、型號代碼組合去搜。）")
+
+
+def _price_compare_nudge(turn_state: Optional[Dict[str, Any]], text: str, tool_steps: List[Dict[str, Any]],
+                         user_message: str = "") -> Optional[str]:
+    """使用者要比價，回答裡有價格，卻一次都沒用 extract_products 讀商品：價格多半是搜尋摘要（常是舊價、別的型號）。擋一次。"""
+    if turn_state is None or turn_state.get("compare_nudged") or not _COMPARE_RE.search(user_message or ""):
+        return None
+    if not _PRICE_HINT_RE.search(text or "") or str(text).lstrip().startswith(("⚠️", "❌", "🛑")):
+        return None
+    if any(st.get("tool") == "extract_products" for st in tool_steps or []):
+        return _compare_answer_check(turn_state, text, user_message)
+    turn_state["compare_nudged"] = True
+    return ("（系統檢查：這是比價，但你還沒用 extract_products 讀過任何一家的商品。搜尋摘要的價格常是舊價、別的型號或別的版本，"
+            "不能直接當答案。請每家網站用 extract_products 讀商品頁或該網站的搜尋結果頁（工具會給 site_search_url），"
+            "表格的價格、庫存、連結照工具回傳的值；讀不到的那家照實寫讀不到。）")
 
 
 def _unsourced_number_nudge(turn_state: Optional[Dict[str, Any]], text: str, user_message: str = "") -> Optional[str]:
@@ -800,6 +1130,151 @@ def _denied_explanation(tool_steps: List[Dict[str, Any]]) -> str:
     tail = f"\n\n其他 {len(done)} 個步驟已照常完成。" if done else ""
     return ("這次需要你同意的操作沒有獲得批准，所以**我沒有執行**：\n" + "\n".join(lines) + tail +
             "\n\n如果還是要做，請再交代一次並按下批准；或告訴我要改用其他方式。")
+
+
+# 被拒絕的工具結果後面附上這段：不准繞道、不准編造（模型最常見的兩種「被拒後硬交差」）
+DENIED_GUIDANCE = ("\n（系統：使用者沒有批准這個操作，它沒有執行、也沒有任何結果。不要改用其他工具、其他程式或其他 AI "
+                   "去做同一件事，也不要自己假設、估計或編造它原本會產生的資料。請照實告訴使用者哪一步被擋住、需要批准什麼。）")
+# 會把工作轉交給其他程式／其他 AI 去做的工具：這一輪有操作被拒後就不准用
+_DELEGATE_TOOLS = frozenset({"dispatch_ai_coding_prompt", "send_ide_feedback"})
+
+# 主代理開工前的拆分判斷（實測：沒被明講就不會拆，全部自己做）。判斷由模型依任務語意做，程式不猜關鍵字。
+SPLIT_DECISION_GUIDE = (
+    "【你是組長：組隊只為了「更快」或「更好」，兩個都做不到就自己做】\n"
+    "開工前判斷：這件事能不能分成 2 份以上「彼此不需要等對方結果」、而且各自都要好幾步的工作？\n"
+    "- 能 → 盡早分派（看檔名、規格就夠了，細節讓成員自己讀，不要你全部讀完才派）：\n"
+    "  1. 每份寫清楚任務與 acceptance（驗收條件：逐條、可實際檢查，含邊界情況，例如中文／é 等非英文字元、空值、負數、0）。\n"
+    "  2. 用 spawn_subagent 同時派出去並給 role（coder／writer／researcher／analyst）；系統會替每位成員挑適合的模型，"
+    "並分散到不同廠商同時跑（任務說明要寫完整，成員看不到你的對話）。\n"
+    "  3. wait_subagents 收齊後，你負責整合與驗證（跑測試、讀回成品），回報時逐條說明驗收條件是否通過。\n"
+    "  4. 你交出成品後，系統會自動請另一家模型的審查員逐條審查（不用自己開審查員）；"
+    "收到 [審查結果] 不通過時，逐條修正並重新驗證。\n"
+    "  · 各自是不同檔案 → 每個子代理的 target_files 只填自己的檔案。\n"
+    "  · 同一份檔案裡的不同函式／段落 → target_files 都填這份檔、ownership 填各自負責的函式名；子代理用 team_edit_file 只改自己那塊，"
+    "系統有檔案鎖與區塊認領，同時改不會互相覆蓋。\n"
+    "  · 有先後依賴的部分不要同時派給不同人；先做前面那份，或交給同一個子代理。\n"
+    "- 不能（很小、只有一步、或環環相扣）→ 自己做，不要為了拆而拆。\n"
+)
+
+# 多代理協作中整檔覆寫既有文字檔：改走 team_edit_file（有檔案鎖、不會蓋掉隊友剛改的段落）
+_TEAM_TEXT_SUFFIXES = (".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".md", ".txt", ".html", ".css", ".yml", ".yaml",
+                       ".toml", ".c", ".cpp", ".h", ".cs", ".go", ".rs", ".java", ".sql", ".sh", ".ps1", ".csv", ".ini", ".xml")
+
+
+def _team_overwrite_redirect(name: str, args: Dict[str, Any]) -> Optional[str]:
+    """在多代理團隊裡用 write_text_file 整檔覆寫既有文字檔 → 回傳改用 team_edit_file 的說明（不算被拒絕）。"""
+    if name != "write_text_file" or not isinstance(args, dict):
+        return None
+    raw = str(args.get("path") or "").strip()
+    if not raw or not raw.lower().endswith(_TEAM_TEXT_SUFFIXES):
+        return None
+    from pathlib import Path
+    try:
+        from .app_skills import expand_path as _xp
+        p = Path(_xp(raw))
+    except Exception:
+        p = Path(os.path.expandvars(raw))
+    if not p.is_file():
+        return None
+    try:
+        current = p.read_text(encoding="utf-8")
+    except Exception:
+        current = None
+    res: Dict[str, Any] = {
+        "ok": False, "redirected": True, "use_tool": "team_edit_file",
+        "error": (f"這不是錯誤，也不是被拒絕：多代理協作中改既有檔案「{p.name}」要改用 team_edit_file，"
+                  "而且不需要等批准。請直接呼叫 team_edit_file(path=同一個路徑, target=要換掉的原文, replacement=新內容)；"
+                  "要整份重寫就把下面 current_content 整段當 target。它有檔案鎖與區塊認領，隊友同時改同一份檔案也不會互相蓋掉。"),
+        "path": str(p)}
+    if current is not None and len(current) <= 6000:
+        res["current_content"] = current
+    return json.dumps(res, ensure_ascii=False)
+# 交接給隊友的工具（看板公告、傳訊）
+_HANDOFF_TOOLS = frozenset({"board_post", "send_to_agent"})
+
+
+def _handoff_denied_note(turn_state: Dict[str, Any]) -> str:
+    ops = "；".join((turn_state.get("denied_ops") or [])[:3])
+    return (f"\n（系統加註：發訊者這一輪有操作沒有獲得批准、沒有執行：{ops}。"
+            "這則訊息裡依賴這些操作的資料或結果都不是實際執行得到的，請勿直接採用。）")
+
+
+_VIDEO_RE = _re.compile(r"影片|視訊|動畫|短片|video|movie|animation|\.mp4|\.mov", _re.I)
+_IMAGE_RE = _re.compile(r"圖片|圖像|照片|插圖|繪製|畫一張|畫張|生圖|海報|image|picture|photo|illustration|\.png|\.jpe?g", _re.I)
+
+
+def _media_kind(turn_state: Optional[Dict[str, Any]]) -> str:
+    """這一輪是不是在產生圖片／影片（決定等模型多久才算卡住）：AI 宣告的種類優先，否則看長時間任務的說明。"""
+    ts = turn_state or {}
+    kind = str(ts.get("long_kind") or "").lower()
+    if kind in MEDIA_STALL_SEC:
+        return kind
+    if not ts.get("long"):
+        return ""
+    text = f"{ts.get('reason') or ''} {ts.get('user_message') or ''}"
+    if _VIDEO_RE.search(text):
+        return "video"
+    if _IMAGE_RE.search(text):
+        return "image"
+    return ""
+
+
+def _team_turn_end(session_id: str, outcome: str, detail: str = "", task_text: str = "", brain: Any = None) -> str:
+    """回報這一輪的結果給團隊；組長 429／超時時會臨時換人當組長，回傳要附在回覆後面的說明。
+    審查員自己壞掉時換一位審查員（或告訴組長沒審查到），不讓組長一直等。"""
+    note = ""
+    try:
+        from .agent_team import team as _t
+        note = _t.note_turn_end(session_id, outcome, detail, task_text) or ""
+    except Exception:
+        pass
+    if outcome != "ok":
+        try:
+            from . import team_review as _rv
+            _rv.on_member_failed(brain, session_id)
+        except Exception:
+            pass
+    return note
+
+
+def _denied_honesty_nudge(turn_state: Optional[Dict[str, Any]], tool_steps: List[Dict[str, Any]]) -> str:
+    """有操作被拒絕時，回覆前提醒一次：不能把沒執行的步驟說成完成、不能交出編出來的結果。"""
+    if not isinstance(turn_state, dict) or turn_state.get("denied_nudged"):
+        return ""
+    if not any(s.get("denied") for s in tool_steps):
+        return ""
+    turn_state["denied_nudged"] = True
+    ops = "、".join((turn_state.get("denied_ops") or [])[:4]) or "部分操作"
+    return (f"（系統檢查：這一輪「{ops}」沒有獲得批准、沒有執行。請重新檢查你剛才的回覆：凡是要靠這些操作才拿得到的資料、"
+            "檔案或結果，都不能寫成已完成，也不能用自己想出來的數字代替。請改成照實說明哪些沒做、為什麼、需要使用者批准什麼；"
+            "其他真的做完的部分照常回報。直接給出修正後的完整回覆。）")
+
+
+def _finalize_reply_notes(text: str, turn_state: Optional[Dict[str, Any]], tool_steps: List[Dict[str, Any]],
+                          session_id: str = "") -> str:
+    """由程式（不靠模型自律）在回覆最後補上：被拒絕沒執行的操作、剛更新的軟體。
+    多代理接力時，下一棒拿到的就是這段回覆，所以被擋住的事實會一起交接過去。"""
+    text = text or ""
+    denied = [s for s in tool_steps if s.get("denied")]
+    if denied and "沒有獲得批准" not in text:
+        ops = (turn_state or {}).get("denied_ops") or []
+        if not ops:
+            from .tool_labels import describe_tool_call
+            ops = [f"{d['action']}{d['detail']}" for d in
+                   (describe_tool_call(s.get("tool", ""), s.get("args") or {}) for s in denied)]
+        text = (text.rstrip() + "\n\n---\n⚠️ 這一輪有 " + str(len(ops)) + " 個操作沒有獲得批准、沒有執行："
+                + "；".join(ops[:5]) + "。上面若有依賴這些操作的資料或結果，都不是實際執行得到的。")
+    note = (turn_state or {}).get("updated_apps_note")
+    if note:
+        in_team = False
+        try:
+            from .agent_team import team as _team
+            in_team = bool(session_id) and _team.agent_for_session(session_id) is not None
+        except Exception:
+            pass
+        if not in_team:   # 多代理接力時不加，免得混進交接內容
+            text = text.rstrip() + "\n\n" + note
+    return text
 
 
 def _alternative_hint(name: str, out: str) -> str:
@@ -1268,6 +1743,19 @@ async def run_turn(
         system_content = brain.SYSTEM_PROMPT + (f"\n{habit_context}" if habit_context else "")
         brain.conversations[session_id] = [{"role": "system", "content": system_content}]
     history: List[Dict[str, Any]] = brain.conversations[session_id]
+    try:  # 多代理團隊分派給這位成員的模型（core/team_roster）：這一輪呼叫模型時排第一
+        from .agent_team import team as _team_r
+        from .team_roster import SOFT_PREFERRED as _SOFT
+        _aid_r = _team_r.agent_for_session(session_id)
+        _mem_r = _team_r.members.get(_aid_r) if _aid_r else None
+        _SOFT.set((_mem_r.model if _mem_r is not None and (model_full_id or "") in _AUTO_MODEL_IDS else "") or "")
+        # 使用者直接下給這個代理的任務（不是隊友傳來的、不是便利貼派工）：沒指定組長、主控也不在團隊時，由它當組長
+        if _aid_r and not str(user_message or "").lstrip().startswith(_TEAM_RELAYED_PREFIXES):
+            _team_r.note_task_from_user(_aid_r)
+    except Exception:
+        pass
+    if os.environ.get("SYNTRA_TRACE_FILE") and not isinstance(history, _TraceHistory):   # 除錯：實測時記下每則訊息
+        history = brain.conversations[session_id] = _TraceHistory(history)
     repair_history(history)
     # 長對話管理：太長就截斷舊工具輸出、摘要最舊的對話（core/context_manager.py）
     from .context_manager import compact_history, make_llm_summarizer
@@ -1463,8 +1951,9 @@ async def run_turn(
             _upd = (_disc or {}).get("updated") if isinstance(_disc, dict) else None
             if _upd:
                 _names = "、".join(f"{u['name']}（{u.get('from') or '舊版'}→{u.get('to') or '新版'}）" for u in _upd[:5])
-                context_prefix = (f"（系統偵測到這些軟體剛更新：{_names}。請在回覆最後用一句話告訴使用者；"
-                                  "之後用到它們時，先看更新提醒並重新探索新介面。）\n" + context_prefix)
+                # 不放進提示詞：實測模型會無視「不要查」，整輪跑去搜尋更新內容、原任務沒做完。
+                # 改由程式在回覆最後補一行（_finalize_reply_notes）
+                turn_state["updated_apps_note"] = f"ℹ️ 偵測到這些軟體剛更新：{_names}。"
         except Exception:
             pass
         # 畫面上有程式跳出「有新版可裝」的視窗：告訴模型（不自動安裝）
@@ -1475,7 +1964,8 @@ async def run_turn(
                 if _pops:
                     _watch.record_popups(_pops)
                     context_prefix = (_watch.render_popup_notice(_pops, _untrusted_sanitizer(brain))
-                                      + "\n請在回覆最後用一句話告訴使用者這件事，並問要不要更新。\n" + context_prefix)
+                                      + "\n這只是順帶告知、不是這輪的任務：在回覆最後用一句話告訴使用者並問要不要更新，"
+                                        "不要為此上網查或呼叫任何工具。\n" + context_prefix)
             except Exception:
                 pass
     # ▼ 軟體操作知識庫：提到某個軟體時，附上操作手冊、功能地圖與以前成功的做法（放在最靠近要求的位置）
@@ -1587,9 +2077,15 @@ async def run_turn(
         specs = specs + [s for s in _TEAM_SPECS if s["name"] != "spawn_subagent" or is_main]
         me = _team.members.get(team_aid)
         if is_main:
+            try:   # 已經在多代理派工裡負責其中一步：自己做好這一步就好，不要再往下拆
+                from .team_dispatch import run_for_agent as _run_for_agent
+                in_dispatch = _run_for_agent(team_aid) is not None
+            except Exception:
+                in_dispatch = False
             role = (
                 f"[你是主代理「{me.name}」。PowerShell 指令請用 terminal_run 在你自己的終端執行；"
                 f"大任務可用 spawn_subagent 拆給子代理平行處理並指定 target_files 與 ownership（明確劃分各自負責的檔案或同一份檔案內的不同函式／區塊），再用 wait_subagents 收結果。\n"
+                f"{'' if in_dispatch else SPLIT_DECISION_GUIDE}"
                 f"【多代理同檔協作鐵律（對標 Antigravity Swarm）】：\n"
                 f"1. 修改既有檔案一律使用 `team_edit_file` 原地精準區塊替換（內建單檔互斥鎖與衝突偵測，多位代理可安全合修同一份檔案的不同區塊）。\n"
                 f"2. **嚴禁為了避開衝突而另開新檔或副本檔**（例如 `*_v2.py`、`*_new.py`、`*_fixed.py`），除非使用者明確要求新增檔案。\n"
@@ -1643,11 +2139,17 @@ async def run_turn(
             prev_u = [ln.split("：", 1)[1].strip() for ln in recent_dialogue.splitlines() if ln.startswith("使用者：")]
             if prev_u:
                 router_query = f"{prev_u[-1]} {user_message}"
+        if team_aid is not None:   # 團隊成員的協作工具一定要看得到（見下方 cap_prefer 的說明）
+            keep.extend(s["name"] for s in _TEAM_SPECS)
         routed = await tool_router.select_specs(router_query, specs, keep)
     # 工具超過服務商上限（128）時要刪哪些：排程工具一律留著（「每 N 分鐘做…」不能變成 AI 自己寫腳本假裝排程），
     # 其餘依和這句話的語意相關度排序，不照清單順序從後面刪（排程工具剛好加在最後面，曾被整批刪掉）
     from .schedule_tools import TOOL_NAMES as _SCHED_NAMES
-    cap_prefer: List[str] = list(keep) + sorted(_SCHED_NAMES)
+    cap_prefer: List[str] = list(keep) + sorted(_SCHED_NAMES) + list(getattr(tool_router, "ALWAYS_KEEP", ()))
+    if team_aid is not None:
+        # 團隊工具接在清單最後面：工具超過 128 個時會被整批刪掉，主代理就看不到 spawn_subagent／team_edit_file，
+        # 只能全部自己做（實測：沒點名就從不拆）
+        cap_prefer += [s["name"] for s in _TEAM_SPECS]
     if len(specs) > MAX_TOOLS_PER_CALL and not (routed and use_routed):
         try:
             _zr = await asyncio.to_thread(tool_router.rank_zero_shot_semantic, user_message, specs)
@@ -1677,6 +2179,11 @@ async def run_turn(
 
     async def _tracked_step_cb(info: Dict[str, Any]):
         _touch_activity()
+        try:   # 團隊成員：記下做到哪，組長用 wait_subagents／check_progress 看得到
+            from .agent_team import team as _team_p
+            _team_p.note_progress(session_id, info)
+        except Exception:
+            pass
         await _emit_step(step_callback, info)
 
     stall_retries_used = 0
@@ -1769,9 +2276,17 @@ async def run_turn(
         _touch_activity()
         _llm_key = turn_state.get("model_used") or model_full_id or "auto"
         _llm_limit = _timing.limit_for("llm", [_llm_key], effective_stall_timeout)
+        if stall_timeout_sec is None:   # 產生圖片／影片：模型等更久才算卡住
+            _llm_limit = max(_llm_limit, MEDIA_STALL_SEC.get(_media_kind(turn_state), 0.0))
         _llm_t0 = time.monotonic()
         if _llm_limit != effective_stall_timeout:
             await _timer(_llm_limit, False, "模型回應")
+        _inflight_holder: Dict[str, str] = {}
+        try:
+            from .model_router import INFLIGHT_MODEL as _INFLIGHT
+            _INFLIGHT.set(_inflight_holder)
+        except Exception:
+            pass
         try:
             res = await _await_with_inactivity_timeout(
                 brain.call_llm(
@@ -1794,6 +2309,12 @@ async def run_turn(
                 _timing.record("llm", [res.get("model_used") or _llm_key], time.monotonic() - _llm_t0)
         except asyncio.TimeoutError:
             await batcher.flush()
+            _stuck = _inflight_holder.get("model")
+            if _stuck:   # 卡住的模型先冷卻 5 分鐘：重試改用下一個候選（多半是別家），不再等同一個卡住的
+                try:
+                    brain.model_router.report_node_failure(_stuck, cooldown_sec=300.0)
+                except Exception:
+                    pass
             if stall_retries_used < effective_max_retries:
                 stall_retries_used += 1
                 await _tracked_step_cb({
@@ -1831,6 +2352,10 @@ async def run_turn(
         if team_aid is not None:
             try:
                 _team.record_usage(session_id, res.get("usage"), res.get("model_used") or model_used, history)
+                _tok = _team.token_alert(session_id)   # token 快用完：告訴使用者（附剩餘數）、隊友，組長評估提前交接
+                if _tok:
+                    await _say(_tok["user_text"])
+                    ephemeral_turn_context = ((ephemeral_turn_context or "") + "\n" + _tok["self_note"]).strip()
             except Exception:
                 pass
         routing_info = {
@@ -1840,6 +2365,7 @@ async def run_turn(
         }
         if not res.get("ok"):
             err = brain.security_guard.sanitize_secrets(res.get("error", "未知錯誤"))
+            err += _team_turn_end(session_id, "model_failed", err, user_message, brain)   # 429／額度用完：組長收回轉派；組長自己卡住就換人帶隊
             history.append({"role": "assistant", "content": err})
             return {"ok": False, "reply": err, "tool_steps": tool_steps, "model_used": model_used,
                     "routing_info": routing_info, "screenshot_b64": latest_shot}
@@ -1919,7 +2445,7 @@ async def run_turn(
                     history.append({"role": "user", "content": _oc_report})
                     _round += 1
                     continue
-                _vn = _verify_nudge(turn_state)
+                _vn = _verify_nudge(turn_state) or _file_warning_nudge(turn_state) or _image_gap_nudge(turn_state)
                 if _vn:
                     history.append({"role": "user", "content": _vn})
                     _round += 1
@@ -1929,8 +2455,10 @@ async def run_turn(
                     history.append({"role": "user", "content": promise_nudge(text)})
                     _round += 1
                     continue
-                _ne = (_no_evidence_nudge(turn_state, guard, tool_steps) or _give_up_nudge(turn_state, text, tool_steps)
+                _ne = (_denied_honesty_nudge(turn_state, tool_steps)
+                       or _no_evidence_nudge(turn_state, guard, tool_steps) or _give_up_nudge(turn_state, text, tool_steps)
                        or _invisible_browser_nudge(turn_state, text, tool_steps)
+                       or _price_compare_nudge(turn_state, text, tool_steps, user_message)
                        or _unsourced_number_nudge(turn_state, text, user_message))
                 if _ne:
                     history.append({"role": "user", "content": _ne})
@@ -1938,6 +2466,14 @@ async def run_turn(
                     continue
                 text = await _verify_final(brain, user_message, text, turn_state, tool_steps, history,
                                            _tracked_step_cb, step_no, task_plan, model_used)
+                text = _finalize_reply_notes(text, turn_state, tool_steps, session_id)
+                try:  # 多代理協作：組長交出成品 → 程式自動交給另一位成員交叉審查；審查員交卷 → 自動送回組長
+                    from . import team_review as _review
+                    text = _review.after_turn(brain, session_id, user_message, tool_steps, text, model_used or "",
+                                              time.time() - (time.monotonic() - turn_started))
+                except Exception:
+                    pass
+                _team_turn_end(session_id, "ok")
                 _remember_usage(brain, user_message, tool_steps, text, tainted=bool(prompt_check.get("injection_detected")),
                                 task_plan=task_plan, model=model_used, started=turn_started)
                 return {"ok": True, "reply": text, "tool_steps": tool_steps, "model_used": model_used,
@@ -2060,7 +2596,7 @@ async def run_turn(
                 history.append({"role": "user", "content": _oc_report})
                 _round += 1
                 continue
-            _vn = _verify_nudge(turn_state)
+            _vn = _verify_nudge(turn_state) or _file_warning_nudge(turn_state) or _image_gap_nudge(turn_state)
             if _vn:
                 history.append({"role": "user", "content": _vn})
                 _round += 1
@@ -2072,6 +2608,7 @@ async def run_turn(
                 continue
             _ne = (_no_evidence_nudge(turn_state, guard, tool_steps) or _give_up_nudge(turn_state, text, tool_steps)
                    or _invisible_browser_nudge(turn_state, text, tool_steps)
+                   or _price_compare_nudge(turn_state, text, tool_steps, user_message)
                    or _unsourced_number_nudge(turn_state, text, user_message))
             if _ne:
                 history.append({"role": "user", "content": _ne})
@@ -2171,6 +2708,7 @@ async def run_turn(
         _round += 1
 
     final = summarize_unfinished(tool_steps, max_steps, reason=unfinished_reason)
+    final += _team_turn_end(session_id, "stuck", unfinished_reason or "沒做完就停了", user_message, brain)
     _record_outcome(brain, user_message, task_plan, tool_steps, False, model_used, turn_started,
                     unfinished_reason or "沒做完就停了", tainted=bool(prompt_check.get("injection_detected")))
     try:  # 步數用完還沒做完：把失敗的做法記成教訓，下次先查資料再做
@@ -2251,11 +2789,31 @@ async def _announce_known_slow(calls, turn_state: Dict[str, Any], step_cb, step_
                        "result_preview": _long.notice(f"「{slow}」以前跑過很久，這一步可能需要比較多時間")})
 
 
+def _gate_snapshot():
+    from .execution_engine import post_verifier
+    return post_verifier.capture_snapshot(False)
+
+
+def _gate_changed(before, after) -> bool:
+    from .execution_engine import post_verifier
+    return bool(post_verifier.verify(before, after).get("ui_changed"))
+
+
 async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, task_plan, model_full_id,
                           session_id: str = "", guard: Optional[ToolGuard] = None,
                           turn_state: Optional[Dict[str, Any]] = None):
     """相鄰的只讀工具並行；會改變狀態的工具依序執行。回傳與 calls 同順序的 [(output, img_b64)]。"""
     mcp = _mcp_manager(brain)
+    for c in calls:   # 比價：模型給的商品名常漏掉商品種類（「主機」），從使用者原話補給工具，免得遊戲片、配件被當成同款
+        if c.get("name") == "extract_products" and isinstance(c.get("args"), dict) and not c["args"].get("_category"):
+            try:
+                from .product_extract import category_from_message
+                q = str(c["args"].get("query") or "")
+                cat = category_from_message(str((turn_state or {}).get("user_message") or ""), q)
+                if cat and cat not in q:
+                    c["args"]["_category"] = f"{q} {cat}"
+            except Exception:
+                pass
 
     memory = _memory(brain)
     from .long_term_memory import READ_ONLY as _MEM_RO, TOOL_NAMES as _MEM_TOOLS
@@ -2273,7 +2831,15 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
     from . import git_tools as _git
     from . import custom_tools as _custom
     from . import agent_team as _teamtools
-    team_agent_id = _teamtools.team.agent_for_session(session_id) if session_id else None
+    try:
+        from .permissions import _TOOL_CATEGORY as _PERM_CATEGORY
+    except Exception:
+        _PERM_CATEGORY = {}
+    # 有權限分類、但分派時不經過 brain.execute_tool 的工具（app_skills／幽靈桌面自己會檢查，不在此列）
+    _PERMISSION_CHECKED_HERE = {
+        n for n in (_local.TOOL_NAMES | _git.TOOL_NAMES | _custom.TOOL_NAMES) if n in _PERM_CATEGORY
+    }
+    team_agent_id =_teamtools.team.agent_for_session(session_id) if session_id else None
     in_team = team_agent_id is not None
     agent_display_name = (
         _teamtools.team.members[team_agent_id].name
@@ -2281,6 +2847,7 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
         else "Syntra"
     )
     from . import app_live_watch as _watch
+    from . import step_gate as _step_gate
     # 只在真的有桌面控制器時觀察（測試用的假 brain 不會去讀真的視窗）
     watching = getattr(brain, "enable_local_tools", True) and getattr(brain, "desktop", None) is not None
 
@@ -2346,6 +2913,37 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
                 blocked = _write_denial.block_reason(turn_state, c["name"], c["args"])
             except Exception:
                 blocked = None
+        # 使用者這一輪剛拒絕了某個操作：不准把工作轉交給其他程式／其他 AI 代做（等於繞過使用者的決定）
+        if not blocked and turn_state is not None and turn_state.get("denied_ops") and c["name"] in _DELEGATE_TOOLS:
+            blocked = json.dumps({"ok": False, "blocked_by_security": True,
+                                  "error": (f"這一輪你剛被拒絕的操作（{'、'.join(turn_state['denied_ops'][:3])}）"
+                                            "不能改由其他程式或其他 AI 代做。請如實告訴使用者被擋在哪一步、需要批准什麼。")},
+                                 ensure_ascii=False)
+        # 團隊裡整檔覆寫既有文字檔 → 導去 team_edit_file（避免蓋掉隊友剛改的段落）
+        if not blocked and in_team:
+            blocked = _team_overwrite_redirect(c["name"], c.get("args") or {})
+        # 有操作被拒後還要在看板／傳訊交接：由程式加註，隊友才不會把沒執行出來的資料當真（實測模型會在看板貼自己編的數字）
+        if not blocked and turn_state is not None and turn_state.get("denied_ops") and c["name"] in _HANDOFF_TOOLS:
+            key = "message"
+            if isinstance(c.get("args"), dict) and str(c["args"].get(key) or "").strip():
+                c["args"][key] = str(c["args"][key]).rstrip() + _handoff_denied_note(turn_state)
+        # 「設定 → 權限與功能」的每次詢問／停用：這幾組工具直接分派給各自的模組，不經過 brain.execute_tool，
+        # 所以要在這裡補上同一道把關（否則位置、git、自造工具等設成「每次詢問」也不會問）
+        if not blocked and c["name"] in _PERMISSION_CHECKED_HERE:
+            enforce = getattr(brain, "_enforce_tool_permission", None)
+            if callable(enforce):
+                try:
+                    blocked = await enforce(c["name"], c["args"])
+                except Exception:
+                    blocked = None
+        # 逐步確認：畫面上的下一步開始前，上一步要先確認達成；沒達成就請模型先回頭完成
+        gate_action = bool(watching and c["name"] in (_DESKTOP_MUTATING_TOOLS | _BACKGROUND_FIRST_TOOLS))
+        if not blocked and gate_action and turn_state is not None:
+            try:
+                blocked = await asyncio.to_thread(_step_gate.check_before, turn_state, c["name"], c["args"],
+                                                  True, _gate_snapshot, _gate_changed)
+            except Exception:
+                blocked = None
         # 追蹤這一步碰到的檔案：先記下參數裡檔案的修改時間，做完再比對（判斷建立／修改還是只讀）
         files_started = time.time()
         files_before = _workfiles.mtimes(_workfiles.find_paths(c["args"])) if not blocked else {}
@@ -2360,9 +2958,9 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
         watch_target = watch_before = None
         if watching and not blocked and c["name"] in _watch.LEARN_TOOLS:
             try:
-                watch_target = await asyncio.to_thread(_watch.target_for, brain, c["name"], c["args"])
+                watch_target = await _side_call(_watch.target_for, brain, c["name"], c["args"])
                 if watch_target:
-                    watch_before = await asyncio.to_thread(_watch.capture_state, watch_target["pid"])
+                    watch_before = await _side_call(_watch.capture_state, watch_target["pid"])
             except Exception:
                 watch_target = None
         # 系統讀回用：動作前先記下目前視窗的基準（每個視窗一輪只記第一次）
@@ -2376,6 +2974,7 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
                 pass
         needs_desk = bool(watching and not blocked and c["name"] in _DESKTOP_MUTATING_TOOLS)
         bg_first = bool(watching and not blocked and c["name"] in _BACKGROUND_FIRST_TOOLS)
+        _trace_event({"start": c["name"], "args": str(c.get("args"))[:300]})
         async with _desktop_turn(needs_desk, agent_display_name, info, step_callback, background_first=bg_first):
             if blocked:
                 out, img = blocked, None
@@ -2384,6 +2983,8 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
                 out, img = await _collab.run(brain, c["args"], turn_state if turn_state is not None else {},
                                              model_full_id), None
             elif c["name"] == _long.TOOL_NAME:  # AI 先告訴系統：接下來是長時間任務
+                if turn_state is not None and str(c["args"].get("kind") or "") in ("image", "video"):
+                    turn_state["long_kind"] = str(c["args"]["kind"])
                 out, img = _long.declare(turn_state if turn_state is not None else {},
                                          str(c["args"].get("reason") or ""), c["args"].get("expected_minutes")), None
             elif "__raw_arguments__" in c["args"]:
@@ -2392,8 +2993,16 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
                 out, img = await _call_mcp_tool(brain, mcp, c)
             elif memory is not None and c["name"] in _MEM_TOOLS:
                 out, img = memory.run_tool(c["name"], c["args"]), None
+            elif c["name"] == "find_places" and _guessed_place(turn_state, c["args"]):
+                # 這輪定位失敗，模型卻自己填了一個使用者沒講的地點（實測：從過去的經驗抄了「台北車站」）
+                out, img = json.dumps({"ok": False, "location_unknown": True,
+                                       "message": "這輪取得位置失敗，而且使用者沒有說在哪裡；「" + str(c["args"].get("near") or "")
+                                                  + "」不是使用者這次講的地點，不能拿來猜。請直接問使用者現在在哪裡"
+                                                  "（地標、車站、地址或區域），或請他開啟 Windows 定位。"}, ensure_ascii=False), None
             elif c["name"] in _local.TOOL_NAMES:
                 out, img = await _local.run_tool(c["name"], c["args"], brain)
+                if c["name"] == "get_current_location" and turn_state is not None and '"ok": false' in (out or ""):
+                    turn_state["location_failed"] = True
             elif c["name"] in _files.TOOL_NAMES:
                 out, img = await _files.run_tool(c["name"], c["args"], brain)
             elif c["name"] in _skills.TOOL_NAMES:
@@ -2435,6 +3044,12 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
                 except Exception as e:
                     out, img = f"❌ 工具執行例外：{type(e).__name__}: {e}", None
         out = brain.security_guard.sanitize_secrets(out or "")
+        if watching and not blocked and turn_state is not None:
+            try:
+                await asyncio.to_thread(_step_gate.note_after, turn_state, c["name"], c["args"], out,
+                                        gate_action, read_only(c["name"]), _gate_snapshot)
+            except Exception:
+                pass
         if not blocked and not _tool_failed(out) and c["name"] not in _MEM_TOOLS:
             try:
                 found = _workfiles.find_paths(c["args"], out)
@@ -2475,6 +3090,14 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
         if len(out) > limit:
             out = out[:limit] + f"\n…（輸出太長，已截斷，只保留前 {limit} 字；需要更多請縮小查詢範圍）"
         out = _search_streak_hint(turn_state, c["name"], out)
+        out = _price_page_hint(turn_state, c["name"], c.get("args") or {}, out,
+                               str((turn_state or {}).get("user_message") or ""))
+        out = _compare_search_hint(turn_state, c["name"], c.get("args") or {}, out,
+                                   str((turn_state or {}).get("user_message") or ""))
+        if c["name"] == "extract_products" and isinstance(turn_state, dict):
+            turn_state.setdefault("px_out", []).append(str(out)[:20000])
+        # 除錯用：實測時記下每個工具的參數與結果（只在設了 SYNTRA_TRACE_FILE 時）
+        _trace_event({"tool": c["name"], "args": c.get("args"), "out": str(out)[:4000]})
         try:
             task_plan.advance_with_tool_call(c["name"], c["args"], out)
         except Exception:
@@ -2483,6 +3106,14 @@ async def _run_tool_batch(brain, calls, step_callback, tool_steps, step_base, ta
         info["failed"] = _tool_failed(out)
         if _DENIED_RE.search(out[:800]):
             info["denied"] = True
+            if turn_state is not None:
+                from .tool_labels import describe_tool_call as _dtc
+                _d = _dtc(c["name"], c.get("args") or {})
+                ops = turn_state.setdefault("denied_ops", [])
+                label = f"{_d['action']}{_d['detail']}"[:80]
+                if label not in ops:
+                    ops.append(label)
+            out = out + DENIED_GUIDANCE
         if watching and not blocked:  # 有真的桌面可以讀回時才要求確認
             _note_verification(turn_state, c["name"], c["args"], read_only(c["name"]), info["failed"], out)
         if tracks_outcome:
@@ -2580,21 +3211,53 @@ def _untrusted_sanitizer(brain) -> Callable[[str], str]:
     return lambda s: fn(s, source_label="UpdatePopup")
 
 
+SIDE_CALL_TIMEOUT = float(os.environ.get("SYNTRA_SIDE_CALL_TIMEOUT", "15"))
+
+
+async def _side_call(fn, *args, timeout: Optional[float] = None):
+    """附加功能（用中學、找更新彈窗）用：在背景執行緒跑，超過時間就放棄回傳 None。
+    軟體「沒有回應」時，無障礙介面的讀取可能一直卡住；附加功能不能拖住使用者的任務。"""
+    import threading
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+
+    def _done(ok: bool, val):
+        if not fut.done():
+            (fut.set_result if ok else fut.set_exception)(val)
+
+    def _run():   # 用獨立的背景執行緒：卡住的那條不佔共用執行緒池，也不擋程式結束
+        try:
+            res = (True, fn(*args))
+        except BaseException as e:  # noqa: BLE001
+            res = (False, e)
+        try:
+            loop.call_soon_threadsafe(_done, *res)
+        except RuntimeError:     # 事件迴圈已經結束：結果沒人要了
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="syntra-side-call").start()
+    try:
+        return await asyncio.wait_for(fut, timeout=timeout or SIDE_CALL_TIMEOUT)
+    except asyncio.TimeoutError:
+        return None
+
+
 async def _after_action_watch(brain, c, out: str, target, before, task_plan) -> str:
     """動作成功後：①按過的按鈕記下效果與用途 ②檢查有沒有跳出更新彈窗，有就附在工具結果後面告訴模型。"""
     from . import app_live_watch as _watch
     try:
         if target and before is not None:
             await asyncio.sleep(0.6)  # 等視窗反應
-            after = await asyncio.to_thread(_watch.capture_state, target["pid"])
-            await asyncio.to_thread(_watch.learn_from_action, target, before, after,
-                                    str(getattr(task_plan, "user_prompt", "") or ""), c["name"])
+            after = await _side_call(_watch.capture_state, target["pid"])
+            if after is not None:
+                await _side_call(_watch.learn_from_action, target, before, after,
+                                 str(getattr(task_plan, "user_prompt", "") or ""), c["name"])
     except Exception:
         pass
     if c["name"] not in _POPUP_CHECK_TOOLS:
         return out
     try:
-        popups = await asyncio.to_thread(_watch.scan_update_popups)
+        popups = await _side_call(_watch.scan_update_popups)
         if popups:
             _watch.record_popups(popups)
             out = out + "\n\n" + _watch.render_popup_notice(popups, _untrusted_sanitizer(brain))

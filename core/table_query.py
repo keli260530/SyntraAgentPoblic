@@ -94,12 +94,13 @@ def _resolve_col(header: List[str], name: str) -> int:
     for i, h in enumerate(header):
         if h.strip() == name:
             return i
-    for i, h in enumerate(header):
-        if name and name.lower() in h.strip().lower():
-            return i
+    # 欄位字母（A、C、AB）優先於「名稱包含」：不然 "C" 會先對到 "Price"
     idx = _col_letter_index(name)
     if idx is not None and idx < len(header):
         return idx
+    for i, h in enumerate(header):
+        if name and name.lower() in h.strip().lower():
+            return i
     raise ValueError(f"找不到欄位「{name}」，欄位有：{'、'.join(h or f'(第{i + 1}欄)' for i, h in enumerate(header))}")
 
 
@@ -139,12 +140,13 @@ def _date(v: Any) -> Optional[_dt.date]:
 
 
 def _cmp_key(v: Any):
-    d = _date(v)
-    if d is not None:
-        return (1, d.toordinal())
+    # 純數字先當數字排：45000 這種值也可能是 Excel 日期序號，但當日期換算後會跟其他數字比錯大小
     n = _num(v)
     if n is not None:
         return (1, n)
+    d = _date(v)
+    if d is not None:
+        return (1, d.toordinal())
     return (2, str(v or "").lower())
 
 

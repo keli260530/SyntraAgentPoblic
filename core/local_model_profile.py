@@ -109,16 +109,53 @@ def gpu_vram_bytes(runner=None) -> Optional[int]:
         best = max(vals) if vals else None
     except Exception:
         best = None
+    if best is None and runner is None:
+        best = _registry_vram_bytes()   # AMD / Intel：顯示卡驅動寫在登錄檔的 64 位元記憶體大小
     if best is None:
-        try:  # AMD / Intel：AdapterRAM（32 位元欄位，超過 4GB 會不準，只當參考）
+        try:  # 最後才用 AdapterRAM：它是 32 位元欄位，最多只能表示 4GB
             out = run(["powershell", "-NoProfile", "-Command",
                        "(Get-CimInstance Win32_VideoController | Measure-Object AdapterRAM -Maximum).Maximum"])
             v = int(str(out).strip() or 0)
-            best = v if v > 512 * 1024 * 1024 else None
+            # 接近 4GB 的值多半是「被截斷」：實際可能是 8GB、16GB，當作不知道，不拿來判斷放不放得下
+            best = v if 512 * 1024 * 1024 < v < 4 * 1024 ** 3 - 64 * 1024 ** 2 else None
         except Exception:
             best = None
     if runner is None:
         _VRAM["value"] = best
+    return best
+
+
+_DISPLAY_CLASS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+
+def _registry_vram_bytes() -> Optional[int]:
+    """讀每張顯示卡驅動登記的 HardwareInformation.qwMemorySize（64 位元，不受 4GB 上限影響）。"""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    best: Optional[int] = None
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS) as cls:
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(cls, i)
+                except OSError:
+                    break
+                i += 1
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(cls, sub) as k:
+                        raw, _t = winreg.QueryValueEx(k, "HardwareInformation.qwMemorySize")
+                except OSError:
+                    continue
+                v = int.from_bytes(raw[:8], "little") if isinstance(raw, (bytes, bytearray)) else int(raw)
+                if v > 512 * 1024 * 1024:
+                    best = max(best or 0, v)
+    except OSError:
+        return None
     return best
 
 

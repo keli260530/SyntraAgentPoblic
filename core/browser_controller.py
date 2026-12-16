@@ -20,8 +20,10 @@ BROWSER_SEPARATE_HINT = ("browser_* 工具操作的是 Syntra 自己另開的瀏
 
 
 # 行情等網頁常只用 class（trend-down、price-up、negative…）和箭頭圖示表示漲跌，轉成文字就看不出方向：
-# 在「沒有正負號的數字」前補上 ▲／▼（每個元素只補一次；這是 Syntra 自己的背景瀏覽器，不影響使用者）
+# 在「沒有正負號的數字」前補上 ▲／▼，讀完文字後用 _TREND_UNMARK_JS 拿掉（不能留在真的網頁上：
+# 會讓之後「文字完全相同」的點擊比對失敗，也會打亂 React 等框架自己管理的 DOM）
 _TREND_MARK_JS = r"""
+var __syntraMarks = [];
 (() => { try {
   const down = /(^|[^a-z])(trend-?down|down|fall|falling|negative|decrease|loss|bear)([^a-z]|$)/i;
   const up = /(^|[^a-z])(trend-?up|up|rise|rising|positive|increase|gain|bull)([^a-z]|$)/i;
@@ -34,9 +36,15 @@ _TREND_MARK_JS = r"""
     const t = (el.textContent || '').trim();
     if (!t || t.length > 24 || !num.test(t)) return;
     el.dataset.syntraTrend = '1';
-    el.insertBefore(document.createTextNode(d ? '▼' : '▲'), el.firstChild);
+    const tn = document.createTextNode(d ? '▼' : '▲');
+    el.insertBefore(tn, el.firstChild);
+    __syntraMarks.push([el, tn]);
   });
 } catch (e) {} })();
+"""
+
+_TREND_UNMARK_JS = r"""
+try { __syntraMarks.forEach(([el, tn]) => { try { tn.remove(); delete el.dataset.syntraTrend; } catch (e) {} }); } catch (e) {}
 """
 
 
@@ -48,8 +56,35 @@ def _metadata_resolver_rules() -> str:
     return ", ".join(f"MAP {h} ~NOTFOUND" for h in hosts)
 
 
+# 網站擋自動程式（機器人驗證、拒絕存取）：不能繞過，要交給使用者
+_SITE_BLOCK_RE = re.compile(
+    r"access (to this page )?(has been )?denied|拒絕存取|are you a robot|verify (that )?you are (a )?human|captcha|"
+    r"unusual traffic|異常流量|請確認您不是機器人|機器人驗證|attention required|just a moment|press (&|and) hold",
+    re.IGNORECASE)
+SITE_BLOCKED_NOTE = ("⛔ 這個網站擋下了自動程式（拒絕存取或要做機器人驗證）。不要嘗試繞過、不要一直換方法重試，"
+                     "也不要改去找別家來交差：直接告訴使用者這個網站不讓 Syntra 操作，把網址（以及店家電話等替代方式）給他，"
+                     "請他自己在瀏覽器完成；需要的話用 open_url_for_user 幫他打開。")
+
+
+def site_blocked(res) -> bool:
+    if not isinstance(res, dict):
+        return False
+    status = res.get("http_status") or res.get("status_code")
+    try:
+        if int(status) in (401, 403, 429):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return bool(_SITE_BLOCK_RE.search(str(res.get("title") or "")))
+
+
 def with_browser_hint(res):
-    """瀏覽器工具失敗或頁面是空白時，附上「這不是使用者的瀏覽器」提示。"""
+    """瀏覽器工具失敗或頁面是空白時，附上「這不是使用者的瀏覽器」提示；網站擋自動程式時說清楚要交給使用者。"""
+    if isinstance(res, dict) and site_blocked(res):
+        res = dict(res)
+        res["blocked_by_site"] = True
+        res["next_step"] = SITE_BLOCKED_NOTE
+        return res
     if isinstance(res, dict) and (not res.get("ok") or str(res.get("url") or "").startswith("about:blank")):
         res = dict(res)
         res["hint"] = BROWSER_SEPARATE_HINT
@@ -432,6 +467,7 @@ class BrowserController:
             """ + _TREND_MARK_JS + """
             // 提取主要文字
             const clone = document.body.cloneNode(true);
+            """ + _TREND_UNMARK_JS + """
             const badTags = clone.querySelectorAll('script, style, noscript, svg, iframe');
             badTags.forEach(el => el.remove());
             const textContent = clone.innerText.replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 5000);
@@ -535,7 +571,9 @@ class BrowserController:
                 "(() => { const c = document.body.cloneNode(true);"
                 " c.querySelectorAll('script,style,noscript,svg').forEach(e => e.remove());"
                 + _TREND_MARK_JS +
-                " return document.body.innerText.replace(/\\n{3,}/g, '\\n\\n').trim(); })()")
+                " const __t = document.body.innerText.replace(/\\n{3,}/g, '\\n\\n').trim();"
+                + _TREND_UNMARK_JS +
+                " return __t; })()")
             return str(r.get("value") or "")[:limit]
         except Exception:
             return ""
@@ -557,8 +595,13 @@ class BrowserController:
                 for (const l of document.querySelectorAll('label')) {{
                     if ((l.innerText || '').includes(sel)) {{ el = l.control || (l.htmlFor && document.getElementById(l.htmlFor)); if (el) break; }}
                 }}
-                if (!el) el = fields.find(e => [(e.placeholder || ''), (e.name || ''), (e.id || ''), (e.getAttribute('aria-label') || ''), (e.title || '')]
-                                              .some(v => v && (v.toLowerCase().includes(low) || low.includes(v.toLowerCase()))));
+                const attrs = e => [(e.placeholder || ''), (e.name || ''), (e.id || ''), (e.getAttribute('aria-label') || ''), (e.title || '')]
+                                     .map(v => v.toLowerCase()).filter(Boolean);
+                // 依可信度排序：完全相同 → 欄位屬性包含選擇器 → 選擇器包含欄位屬性（只認 4 字以上，
+                // 否則 name="s"／"q" 這種搜尋框會對上 "password"、"username"，把密碼打進搜尋框）
+                if (!el) el = fields.find(e => attrs(e).some(v => v === low));
+                if (!el) el = fields.find(e => attrs(e).some(v => v.includes(low)));
+                if (!el) el = fields.find(e => attrs(e).some(v => v.length >= 4 && low.includes(v)));
             }}
             if (!el && fields.length === 1) el = fields[0];
             if (!el) return {{ok: false, error: '找不到輸入框: ' + sel + '（畫面上有 ' + fields.length + ' 個輸入框，可用 browser_extract 看欄位名稱）'}};

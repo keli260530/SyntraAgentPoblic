@@ -628,7 +628,10 @@ class ApiManagerDialog(QDialog):
                 scr = QApplication.primaryScreen()
                 if scr is not None:
                     av = scr.availableGeometry()
-                    self.resize(min(1220, int(av.width() * 0.92)), min(900, int(av.height() * 0.92)))
+                    w = min(1220, int(av.width() * 0.92))
+                    h = min(900, int(av.height() * 0.92))
+                    self.setMinimumSize(min(920, w), min(700, h))  # 小螢幕不強迫超出
+                    self.resize(w, h)
             except Exception:
                 pass
             self.setStyleSheet(MODERN_DARK_STYLE)
@@ -1573,7 +1576,7 @@ class ApiManagerDialog(QDialog):
                              f" <span style='color:{color}'>●</span><br>{lines}</div>")
             stamp = datetime.datetime.now().strftime("%H:%M:%S")
             body = "".join(parts) or "<span style='color:#94a3b8'>尚未設定任何 API。</span>"
-            self.sig_usage_ready.emit(body + f"<div style='color:#64748b;font-size:11px'>更新時間 {stamp}</div>")
+            self.sig_usage_ready.emit(body + f"<div style='color:#94a3b8;font-size:11px'>更新時間 {stamp}</div>")
         except Exception as e:
             self.sig_usage_ready.emit(f"<span style='color:#f87171'>讀取用量失敗：{e}</span>")
         finally:
@@ -2037,7 +2040,7 @@ class SecurityPinDialog(QDialog):
             colors = {"LOW": "#4ade80", "MEDIUM": "#fbbf24", "HIGH": "#fb923c", "CRITICAL": "#f87171"}
             hint = ("每次都需要你親自確認" if tier == "CRITICAL" or is_tx
                     else "同樣的事你批准 2 次後，之後會依前例自動放行（拒絕一次就重新計算）")
-            badge = QLabel(f"● {html.escape(str(details.get('risk_tier_label') or tier))}　<span style='color:#64748b'>"
+            badge = QLabel(f"● {html.escape(str(details.get('risk_tier_label') or tier))}　<span style='color:#94a3b8'>"
                            f"{html.escape(hint)}</span>")
             badge.setWordWrap(True)
             badge.setStyleSheet(f"color: {colors.get(tier, '#94a3b8')}; font-size: 12px; font-weight: bold;")
@@ -2126,7 +2129,7 @@ class SecurityPinDialog(QDialog):
         layout.addLayout(btn_row)
 
         tip = QLabel("永久允許後，可在 設定 → 🔐 權限與功能 →「AI 可使用的應用程式」隨時移除。")
-        tip.setStyleSheet("color: #64748b; font-size: 11.5px;")
+        tip.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
         layout.addWidget(tip)
         self.pin_input = QLineEdit()  # accept_approval 需要；程式請求不需要 PIN
 
@@ -2163,11 +2166,11 @@ class SecurityPinDialog(QDialog):
         tech = QLabel(html.escape(str(d.get("tech", ""))))
         tech.setWordWrap(True)
         tech.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        tech.setStyleSheet("color: #64748b; font-family: Consolas, monospace; font-size: 11px;")
+        tech.setStyleSheet("color: #94a3b8; font-family: Consolas, monospace; font-size: 11px;")
         tech.setVisible(False)
         btn_tech = QPushButton("顯示技術細節")
         btn_tech.setFlat(True)
-        btn_tech.setStyleSheet("color: #64748b; text-align: left; border: none;")
+        btn_tech.setStyleSheet("color: #94a3b8; text-align: left; border: none;")
         btn_tech.clicked.connect(lambda: (tech.setVisible(not tech.isVisible()),
                                           btn_tech.setText("隱藏技術細節" if tech.isVisible() else "顯示技術細節"),
                                           self.adjustSize()))
@@ -2194,7 +2197,7 @@ class SecurityPinDialog(QDialog):
 
         tip = QLabel("提示：按 Enter 等同「允許（單次）」；按「永久允許」則下次同類操作不再詢問。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color: #64748b; font-size: 11.5px;")
+        tip.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
         layout.addWidget(tip)
         self.pin_input = QLineEdit()  # accept_approval 需要；一般詢問不需要 PIN
         btn_ok.setFocus()
@@ -2484,6 +2487,7 @@ class MainWindow(QMainWindow, AgentTeamMixin):
         i18n.register_listener(self._on_language_changed_global)
         self.setWindowTitle(t("app_title"))
         self.resize(1420, 890)
+        self._fit_window_to_screen(initial=True)  # 小螢幕／高 DPI 縮放時不超出可用範圍
         self.setStyleSheet(MODERN_DARK_STYLE)
 
         self.setWindowIcon(self._load_app_icon())
@@ -2526,6 +2530,12 @@ class MainWindow(QMainWindow, AgentTeamMixin):
                                                   supervisor=self.supervisor)
         except Exception:
             self.telegram_bridge = None
+        try:   # LINE 雙向遠端（Webhook＋自動 Cloudflare 通道）
+            from core.line_bot import LineBridge
+            self.line_bridge = LineBridge(self.settings_manager, self.security_guard, self.agent_brain,
+                                          supervisor=self.supervisor)
+        except Exception:
+            self.line_bridge = None
         self.webhook_server = None
 
         # 即時畫面串流與錄影引擎 (12 FPS 流暢同步)
@@ -2768,11 +2778,23 @@ class MainWindow(QMainWindow, AgentTeamMixin):
         self.sig_security_ticket.connect(self._on_security_ticket)
         self.sig_app_consent.connect(self._on_app_consent_request)
         self.sig_file_review.connect(self._on_file_review_request)
+        try:   # 使用者在用電腦、AI 又要用到畫面時：跳出不搶焦點的詢問視窗（背景桌面／等我離開／現在做）
+            from ui.screen_yield_dialog import install_screen_yield_asker
+            install_screen_yield_asker(self)
+        except Exception:
+            pass
+        try:   # AI 徵用畫面時，螢幕四邊（到工作列上緣）亮起流動的彩虹邊框；使用者一碰就熄
+            from ui.takeover_glow import install_takeover_glow
+            install_takeover_glow(self)
+        except Exception:
+            pass
         if hasattr(self, "agent_brain"):
             self.agent_brain.app_consent_callback = self._request_app_consent_async
             self.agent_brain.file_review_callback = self._request_file_review_async
         self.sig_context_update.connect(self._on_context_update)
         self.sig_api_mutation.connect(self._on_api_mutation_event)
+        # 第一次安裝沒接模型時學軟體會先等著；一接上模型就開始
+        self.sig_api_mutation.connect(lambda *_: QTimer.singleShot(1500, self._schedule_app_auto_discovery))
 
     def _on_api_mutation_event(self, event_type: str, info: Dict[str, Any], source: str, message: str):
         # 1. 系統右下角托盤通知
@@ -2847,6 +2869,16 @@ class MainWindow(QMainWindow, AgentTeamMixin):
 
         # 3. 說明選單
         self.menu_help = menubar.addMenu(t("menu_help"))
+        try:
+            from ui.onboarding_wizard import get_onboarding_text
+            _ob_label = get_onboarding_text("menu_action")
+        except Exception:
+            _ob_label = "🚀 新手引導與功能介紹"
+        act_help_onboarding = self.menu_help.addAction(_ob_label)
+        act_help_onboarding.triggered.connect(self.open_onboarding_wizard)
+        act_help_about = self.menu_help.addAction("ℹ️ 關於 Syntra 與法律資訊（隱私、條款、刪除資料）")
+        act_help_about.triggered.connect(self.open_about_legal_dialog)
+        self.menu_help.addSeparator()
         act_help_kill = self.menu_help.addAction(t("menu_kill_switch"))
         act_help_kill.triggered.connect(self.trigger_kill_switch)
 
@@ -3065,7 +3097,7 @@ class MainWindow(QMainWindow, AgentTeamMixin):
         tq_layout.setContentsMargins(6, 8, 6, 8)
         tq_layout.setSpacing(8)
 
-        tq_layout.addWidget(QLabel("<span style='font-size:11px;font-weight:700;color:#64748b;'>快速執行</span>"))
+        tq_layout.addWidget(QLabel("<span style='font-size:11px;font-weight:700;color:#94a3b8;'>快速執行</span>"))
 
         self.btn_q1 = QPushButton(t("btn_q_capture"))
         self.btn_q1.clicked.connect(self.capture_current_selection_to_chat)
@@ -3156,7 +3188,7 @@ class MainWindow(QMainWindow, AgentTeamMixin):
         th_layout.addWidget(self.list_history_perm, stretch=1)
 
         # 暫存區
-        th_layout.addWidget(QLabel("<b>⏳ 暫存區</b> <span style='font-size:10px;color:#f87171;'>(逾 2 週無對話自動清理)</span><br><span style='font-size:10.5px;color:#64748b;'>💡 拖曳項目至上方即可永久保存</span>"))
+        th_layout.addWidget(QLabel("<b>⏳ 暫存區</b> <span style='font-size:10px;color:#f87171;'>(逾 2 週無對話自動清理)</span><br><span style='font-size:10.5px;color:#94a3b8;'>💡 拖曳項目至上方即可永久保存</span>"))
         self.list_history_temp = DraggableHistoryList("temp", on_drop_callback=self._on_history_dropped)
         self.list_history_temp.itemClicked.connect(self._on_history_item_clicked)
         self.list_history_temp.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -3927,6 +3959,11 @@ class MainWindow(QMainWindow, AgentTeamMixin):
         except Exception:
             pass
         self._team_shutdown()
+        if getattr(self, "line_bridge", None) is not None:
+            try:
+                self.line_bridge.stop()     # 關掉自己開的 Cloudflare 通道，不留在背景
+            except Exception:
+                pass
         QApplication.instance().quit()
 
     @staticmethod
@@ -4005,10 +4042,90 @@ class MainWindow(QMainWindow, AgentTeamMixin):
                 if label:
                     btn.setToolTip(f"點擊執行：{label}")
 
+    def _fit_window_to_screen(self, initial: bool = False):
+        """非最大化／全螢幕時，把視窗縮到所在螢幕可用範圍內並拉回畫面。
+
+        預設 1420×890 在 1366×768 筆電、或 1920×1080 搭配 125%/150% 縮放
+        （邏輯解析度約 1536×864／1280×720）時會超出螢幕；最大化看起來正常，
+        但一般視窗模式就會過大、標題列或底部輸入框跑到畫面外。
+        """
+        try:
+            if self.windowState() & (Qt.WindowMaximized | Qt.WindowFullScreen):
+                return
+            scr = None
+            try:
+                scr = self.screen() if self.isVisible() else None
+            except Exception:
+                scr = None
+            if scr is None:
+                scr = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+            if scr is None:
+                return
+            av = scr.availableGeometry()
+            # 外框（標題列＋邊框）厚度：顯示後才量得到，之前先抓保守值
+            frame_w = max(0, self.frameGeometry().width() - self.width()) if self.isVisible() else 16
+            frame_h = max(0, self.frameGeometry().height() - self.height()) if self.isVisible() else 40
+            max_w = max(480, av.width() - frame_w)
+            max_h = max(360, av.height() - frame_h)
+            if initial:
+                max_w = min(max_w, int(av.width() * 0.92))
+                max_h = min(max_h, int(av.height() * 0.92))
+            # 子元件的最小尺寸總和可能比小螢幕還大 → 明確設定上限，避免被版面撐爆
+            need = self.minimumSize().expandedTo(self.minimumSizeHint())
+            if need.width() > max_w or need.height() > max_h:
+                self.setMinimumSize(min(need.width(), max_w), min(need.height(), max_h))
+            new_w = min(self.width(), max_w)
+            new_h = min(self.height(), max_h)
+            if (new_w, new_h) != (self.width(), self.height()):
+                self.resize(new_w, new_h)
+            # 位置：初次置中；之後只在跑出螢幕時拉回
+            fg = self.frameGeometry()
+            if initial and not self.isVisible():
+                x = av.x() + (av.width() - new_w - frame_w) // 2
+                y = av.y() + (av.height() - new_h - frame_h) // 2
+            else:
+                x = min(max(fg.x(), av.x()), av.x() + av.width() - fg.width())
+                y = min(max(fg.y(), av.y()), av.y() + av.height() - fg.height())
+                x = max(x, av.x())
+                y = max(y, av.y())
+            if (x, y) != (fg.x(), fg.y()):
+                self.move(x, y)
+        except Exception:
+            pass
+
+    def changeEvent(self, event):
+        try:
+            if event.type() == QEvent.WindowStateChange:
+                st = self.windowState()
+                if not (st & Qt.WindowMinimized):
+                    if st & Qt.WindowFullScreen:
+                        self._pre_minimize_state = "fullscreen"
+                    elif st & Qt.WindowMaximized:
+                        self._pre_minimize_state = "maximized"
+                    else:
+                        self._pre_minimize_state = "normal"
+        except Exception:
+            pass
+        super().changeEvent(event)
+
+    def _on_screen_changed(self, _screen=None):
+        # 拖到較小的螢幕、或系統縮放比例改變時重新貼齊
+        QTimer.singleShot(0, self._fit_window_to_screen)
+
     def showEvent(self, event):
         super().showEvent(event)
         # Qt 建立原生視窗並顯示後再補綁一次 Win32 工作列與視窗類別圖示，確保工作列絕不空白
         QTimer.singleShot(0, self._apply_win32_taskbar_icon)
+        # 顯示後外框尺寸才準確 → 再檢查一次是否超出螢幕
+        QTimer.singleShot(0, self._fit_window_to_screen)
+        if not getattr(self, "_screen_change_hooked", False):
+            try:
+                wh = self.windowHandle()
+                if wh is not None:
+                    wh.screenChanged.connect(self._on_screen_changed)
+                    self._screen_change_hooked = True
+            except Exception:
+                pass
         if not getattr(self, "_tooltips_installed", False):
             self._tooltips_installed = True
             QTimer.singleShot(50, self._install_missing_button_tooltips)
@@ -4029,9 +4146,25 @@ class MainWindow(QMainWindow, AgentTeamMixin):
 
     def show_and_activate(self):
         """還原並將視窗強制拉到最上層獲取使用者焦點"""
-        self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
-        self.showNormal()
-        self.show()
+        # 只解除最小化，保留原本的最大化／全螢幕狀態（以前 showNormal() 會把最大化變回過大的一般視窗）。
+        # Qt 在 Windows 最小化後 windowState() 只剩 Minimized，所以改用 changeEvent 記下的最小化前狀態。
+        st = self.windowState()
+        if st & Qt.WindowMinimized:
+            prev = getattr(self, "_pre_minimize_state", "normal")
+        elif st & Qt.WindowFullScreen:
+            prev = "fullscreen"
+        elif st & Qt.WindowMaximized:
+            prev = "maximized"
+        else:
+            prev = "normal"
+        if prev == "fullscreen":
+            self.showFullScreen()
+        elif prev == "maximized":
+            self.showMaximized()
+        else:
+            self.showNormal()
+            self.show()
+            self._fit_window_to_screen()
         self.setWindowIcon(self._load_app_icon())
         self._apply_win32_taskbar_icon()
         self.raise_()
@@ -4040,7 +4173,8 @@ class MainWindow(QMainWindow, AgentTeamMixin):
             import win32con
             import win32gui
             hwnd = int(self.winId())
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            # SW_RESTORE 會把最大化視窗還原成一般大小 → 只在一般模式才用；最大化／全螢幕用 SW_SHOW 拉到前景即可
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE if prev == "normal" else win32con.SW_SHOW)
             win32gui.SetForegroundWindow(hwnd)
         except Exception:
             pass
@@ -5656,9 +5790,39 @@ class MainWindow(QMainWindow, AgentTeamMixin):
             return False
         return True
 
+    def _check_agenda_reminders(self):
+        """個人行事曆的提醒：到時間跳系統通知（不用叫 AI，省額度）。每 30 秒看一次。"""
+        import time as _t
+        if _t.time() - getattr(self, "_agenda_checked_at", 0) < 30:
+            return
+        self._agenda_checked_at = _t.time()
+        try:
+            from core import agenda as _agenda
+            due = _agenda.due_reminders()
+        except Exception:
+            return
+        for r in due[:5]:
+            try:
+                self.tray.showMessage("📅 行程提醒", r["message"], self.tray.icon(), 15000)
+            except Exception:
+                pass
+            try:
+                self.statusBar().showMessage(f"📅 {r['message']}", 15000)
+            except Exception:
+                pass
+        if due:   # 有設定 Discord／Telegram：提醒也推到手機（人不在電腦前也收得到）
+            try:
+                from core import remote_channels as _rc
+                if _rc.available():
+                    text = "\n".join(f"📅 行程提醒：{r['message']}" for r in due[:5])
+                    self.async_worker.submit(_rc.send(text))
+            except Exception:
+                pass
+
     def _check_and_run_schedules(self):
         """定時器觸發：到期排程一次跑一個；忙碌時標記等待，空檔再跑。"""
         from core import schedule_runner
+        self._check_agenda_reminders()
         try:
             started = schedule_runner.tick(self.schedule_manager, self._schedule_busy_reason,
                                            self._dispatch_schedule_run)
@@ -6114,6 +6278,37 @@ class MainWindow(QMainWindow, AgentTeamMixin):
             except Exception:
                 pass
 
+    def open_about_legal_dialog(self):
+        try:
+            from ui.about_legal_dialog import AboutLegalDialog
+            # 確認刪除後走正常結束流程；刪除程序會等 Syntra 結束才動手，使用者取消結束就不刪
+            AboutLegalDialog(self, on_wipe_confirmed=self._safe_quit).exec_()
+        except Exception as e:
+            self.append_log(f"⚠️ 無法開啟關於視窗：{e}", "#fbbf24")
+
+    def open_onboarding_wizard(self):
+        """開啟 5 語系互動式首次上手引導精靈（含官網 API 教學連結與一鍵示範任務）。"""
+        try:
+            # 彈出當下即刻寫入完成旗標與本機標記檔：確保只在首次安裝主動顯示一次，之後重開電腦絕不再主動跳出
+            if hasattr(self, "settings_manager") and hasattr(self.settings_manager, "set_onboarding_completed"):
+                self.settings_manager.set_onboarding_completed(True)
+            from ui.onboarding_wizard import OnboardingWizard
+            dlg = OnboardingWizard(
+                self,
+                api_manager=getattr(self, "api_manager", None),
+                on_open_api_settings=lambda: self.open_settings_dialog(1),
+                on_language_changed=lambda _code: self._retranslate_ui(),
+            )
+            dlg.exec_()
+            QTimer.singleShot(1500, self._schedule_app_auto_discovery)  # 引導中接好模型 → 開始學軟體
+            prompt = getattr(dlg, "selected_demo_prompt", None)
+            if prompt and hasattr(self, "chat_input_card"):
+                self.chat_input_card.text_edit.setPlainText(prompt)
+                if hasattr(self, "send_current_prompt"):
+                    QTimer.singleShot(150, self.send_current_prompt)
+        except Exception as e:
+            self.append_log(f"⚠️ 無法開啟新手引導：{e}", "#fbbf24")
+
     def _on_language_changed_global(self, lang_code: str):
         self._retranslate_ui()
 
@@ -6563,7 +6758,7 @@ class MainWindow(QMainWindow, AgentTeamMixin):
         aid = work.get("aid") or self.active_agent_id
         lead_icon = f"<img src='syntra-anim://{aid}' width='16' height='16' style='vertical-align:middle;'>"
         head = (f"{lead_icon} 處理中…（已執行 {n_steps} 步）" if n_steps else f"{lead_icon} 思考中…")
-        head += f" <span style='color:#6e7681;'>{html.escape(self._work_timer_text(work))}</span>"
+        head += f" <span style='color:#94a3b8;'>{html.escape(self._work_timer_text(work))}</span>"
         return (
             f"<div align='left' style='font-size:12.5px;color:#9ca3af;text-align:left;'>{head}</div>"
             + self._work_items_html([h for _, h in work["items"]])
@@ -6695,7 +6890,7 @@ class MainWindow(QMainWindow, AgentTeamMixin):
             icon, state = "✅", "已"
         desc = describe_tool_call(step.get("tool", ""), step.get("args"))
         detail = (
-            f" <span style='color:#6e7681;'>{html.escape(desc['detail'])}</span>" if desc["detail"] else ""
+            f" <span style='color:#94a3b8;'>{html.escape(desc['detail'])}</span>" if desc["detail"] else ""
         )
         if status == "ECC_WARN":
             text = f"{html.escape(desc['action'])}（{state}）"
@@ -6823,6 +7018,11 @@ class MainWindow(QMainWindow, AgentTeamMixin):
     def _compact_text_html(text: str) -> str:
         """純文字 → HTML。模型常在段落間塞好幾個空行，每個 \\n 都變 <br> 會讓行距大得誇張：
         程式碼區塊外的連續空行一律縮成「半行高」的段落間距；程式碼區塊內保持原樣。"""
+        try:   # 對話框不會排版 LaTeX：$\frac{1}{2}$ 這類數學式先換成 ½（作業輔導常見）
+            from core.math_text import render as _render_math
+            text = _render_math(text or "")
+        except Exception:
+            pass
         parts = re.split(r"(```[\s\S]*?```)", (text or "").strip("\n"))
         out = []
         for i, part in enumerate(parts):
@@ -7047,8 +7247,8 @@ class MainWindow(QMainWindow, AgentTeamMixin):
                 <div style='line-height:1.6;'>{formatted}</div>
                 {img_block}
                 <div align='right' style='font-size:12px; margin-top:4px; line-height:100%;'>
-                  <a href='action:copy_user:{aid}:{idx}' title='複製此提問內容' style='text-decoration:none; color:#6e7681;'>📋</a>&nbsp;&nbsp;
-                  <a href='action:edit_user:{aid}:{idx}' title='編輯並撤回此提問與後續回覆' style='text-decoration:none; color:#6e7681;'>✏️</a>
+                  <a href='action:copy_user:{aid}:{idx}' title='複製此提問內容' style='text-decoration:none; color:#94a3b8;'>📋</a>&nbsp;&nbsp;
+                  <a href='action:edit_user:{aid}:{idx}' title='編輯並撤回此提問與後續回覆' style='text-decoration:none; color:#94a3b8;'>✏️</a>
                 </div>
               </td></tr>
             </table>
@@ -7104,7 +7304,7 @@ class MainWindow(QMainWindow, AgentTeamMixin):
                         u_esc = html.escape(u_raw, quote=True)
                         s_lines.append(
                             f"• <a href='{u_esc}' style='color:#60a5fa; text-decoration:underline;'>{u_title}</a>"
-                            f"<br>&nbsp;&nbsp;<span style='color:#6e7681; font-size:11.5px;'>{html.escape(u_raw)}</span>"
+                            f"<br>&nbsp;&nbsp;<span style='color:#94a3b8; font-size:11.5px;'>{html.escape(u_raw)}</span>"
                         )
                     sources_html += (
                         "<table width='100%' cellspacing='0' cellpadding='8' bgcolor='#0f172a' "
@@ -7115,11 +7315,11 @@ class MainWindow(QMainWindow, AgentTeamMixin):
 
             actions_html = f"""
                 <div style='margin-top:6px; font-size:12px; line-height:100%;'>
-                    <a href='action:like:{aid}:{idx}' title='回答有幫助（記住這個做法）' style='text-decoration:none; color:#6e7681;'>👍</a>&nbsp;&nbsp;
-                    <a href='action:dislike:{aid}:{idx}' title='回報問題並填寫原因（忘掉錯誤做法）' style='text-decoration:none; color:#6e7681;'>👎</a>&nbsp;&nbsp;
-                    <a href='action:retry:{aid}:{idx}' title='以相同提問重新產生回覆' style='text-decoration:none; color:#6e7681;'>🔄</a>&nbsp;&nbsp;
-                    <a href='action:copy_ai:{aid}:{idx}' title='複製 AI 回覆全文至剪貼簿' style='text-decoration:none; color:#6e7681;'>📋</a>&nbsp;&nbsp;
-                    <a href='action:more:{aid}:{idx}' title='更多操作（分支、朗讀、匯出、舉報、步驟紀錄）' style='text-decoration:none; color:#6e7681; font-weight:bold;'>⋯</a>
+                    <a href='action:like:{aid}:{idx}' title='回答有幫助（記住這個做法）' style='text-decoration:none; color:#94a3b8;'>👍</a>&nbsp;&nbsp;
+                    <a href='action:dislike:{aid}:{idx}' title='回報問題並填寫原因（忘掉錯誤做法）' style='text-decoration:none; color:#94a3b8;'>👎</a>&nbsp;&nbsp;
+                    <a href='action:retry:{aid}:{idx}' title='以相同提問重新產生回覆' style='text-decoration:none; color:#94a3b8;'>🔄</a>&nbsp;&nbsp;
+                    <a href='action:copy_ai:{aid}:{idx}' title='複製 AI 回覆全文至剪貼簿' style='text-decoration:none; color:#94a3b8;'>📋</a>&nbsp;&nbsp;
+                    <a href='action:more:{aid}:{idx}' title='更多操作（分支、朗讀、匯出、舉報、步驟紀錄）' style='text-decoration:none; color:#94a3b8; font-weight:bold;'>⋯</a>
                 </div>
             """
             bubble_html = f"""
@@ -7467,9 +7667,9 @@ class MainWindow(QMainWindow, AgentTeamMixin):
             import urllib.parse
             path = urllib.parse.unquote(url_str[len("action:open_file:"):]).strip()
             if os.path.isfile(path):
-                from ui.file_review_dialog import open_for_preview
-                runnable = os.path.splitext(path)[1].lower() in (".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".scr")
-                open_for_preview(path, runnable)  # 可執行檔不執行，只在檔案總管中選取
+                from ui.file_review_dialog import is_safe_to_open, open_for_preview
+                # 白名單：只有文件／圖片／影音等內容檔才直接開啟；其他（含 .hta、.lnk、.url 等）只在檔案總管中選取
+                open_for_preview(path, not is_safe_to_open(path))
                 self.statusBar().showMessage(f"📂 已開啟：{path}", 4000)
             else:
                 self.statusBar().showMessage(f"⚠️ 找不到這個檔案（可能被移動或刪除了）：{path}", 6000)
@@ -8040,12 +8240,17 @@ class MainWindow(QMainWindow, AgentTeamMixin):
                 pass
 
     def _sync_remote_channels(self) -> None:
-        """Telegram／Webhook 依目前設定開關（設定存檔後幾秒內生效，不必重開 Syntra）。"""
+        """Telegram／LINE／Webhook 依目前設定開關（設定存檔後幾秒內生效，不必重開 Syntra）。"""
         if getattr(self, "telegram_bridge", None) is not None:
             try:
                 self.telegram_bridge.start()   # 沒啟用時輪詢迴圈自己待命
             except Exception:
                 pass
+        if getattr(self, "line_bridge", None) is not None:
+            try:
+                self.line_bridge.sync(asyncio.get_running_loop())
+            except Exception as e:
+                print(f"[line] 啟動失敗：{e}", flush=True)
         try:
             wh = (self.settings_manager.get_raw() or {}).get("webhook") or {}
             srv = getattr(self, "webhook_server", None)
@@ -9489,7 +9694,7 @@ class MainWindow(QMainWindow, AgentTeamMixin):
         repaired = self.security_guard.self_healing.inspect_and_regenerate()
         if not repaired:
             cnt = self.security_guard.self_healing.get_healing_status().get("monitored_core_modules", 0)
-            self.txt_citadel_output.setPlainText(f"✅ 自檢完成！{cnt} 個核心防禦模組指紋 100% 完整無污染，無代碼缺失或篡改。")
+            self.txt_citadel_output.setPlainText(f"✅ 自檢完成！{cnt} 個核心防禦模組的指紋都和基準一致，這次檢查沒有發現缺失或被改動的檔案。")
         else:
             lines = [f"🚨 自身防禦代碼遭攻擊，已自動原位重構修補補齊："]
             for r in repaired:
@@ -9618,7 +9823,7 @@ class MainWindow(QMainWindow, AgentTeamMixin):
     def _totp_uninstall_unlock_ui(self):
         if not self._has_totp_dlc():
             if hasattr(self, "txt_totp_output"):
-                self.txt_totp_output.setPlainText("MIT 開源主程式未啟用核心防刪鎖，可直接透過 Windows 設定或 Uninstall.bat 自由移除／搬移。")
+                self.txt_totp_output.setPlainText("MIT 開源主程式未啟用核心防刪鎖，可直接透過 Windows「設定 → 應用程式」或安裝目錄內的 Uninstall.exe 乾淨移除。")
             return
         ok = self._prompt_totp_authenticator_dialog(mode="uninstall")
         if ok:
@@ -9827,7 +10032,22 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Syntra.Agent.Desktop")
     except Exception:
         pass
+    # 本程式自己做 Per-Monitor DPI（視窗座標＝實體像素，框選截圖、點擊座標都靠這個）。
+    # 其他軟體在系統層設的 Qt 縮放環境變數會讓座標變成邏輯像素、框選截到別的區域，所以啟動前清掉。
+    for _qt_var in ("QT_AUTO_SCREEN_SCALE_FACTOR", "QT_SCALE_FACTOR", "QT_SCREEN_SCALE_FACTORS",
+                    "QT_ENABLE_HIGHDPI_SCALING", "QT_DEVICE_PIXEL_RATIO"):
+        os.environ.pop(_qt_var, None)
     app = QApplication(sys.argv)
+    try:
+        from ui import a11y as _a11y
+        _a11y.install(app)  # 只有符號的按鈕補上螢幕閱讀器名稱
+    except Exception:
+        pass
+    try:
+        from ui import window_fit as _wfit
+        _wfit.install(app)  # 每個視窗自動適應螢幕大小：不超出螢幕、太高自動捲動、換螢幕重新調整
+    except Exception:
+        pass
     app.setApplicationName("Syntra 星樞")
     app.setQuitOnLastWindowClosed(False)
     try:
@@ -9892,6 +10112,11 @@ def main():
     else:
         _log_boot("Step 8: show_and_activate")
         window.show_and_activate()
+        try:
+            if hasattr(window, "settings_manager") and not window.settings_manager.is_onboarding_completed():
+                QTimer.singleShot(700, window.open_onboarding_wizard)
+        except Exception:
+            pass
     _log_boot("Step 9: app.exec_()")
 
     sys.exit(app.exec_())

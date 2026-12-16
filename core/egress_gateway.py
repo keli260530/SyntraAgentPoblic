@@ -165,6 +165,59 @@ def _ip_kind(ip: ipaddress._BaseAddress) -> str:
     return "public"
 
 
+def _parse_ip_loose(host: str) -> Optional[ipaddress._BaseAddress]:
+    """像作業系統 inet_aton 一樣寬鬆解析 IPv4：十進位整數（2852039166）、十六進位（0xA9FEA9FE）、
+    八進位或縮寫的點分寫法（0251.0376.0251.0376、169.254.43518）。不是 IP 回傳 None。"""
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return None
+    try:
+        return ipaddress.ip_address(h)
+    except ValueError:
+        pass
+    parts = h.split(".")
+    if not 1 <= len(parts) <= 4:
+        return None
+    nums: List[int] = []
+    for p in parts:
+        try:
+            if p.startswith("0x"):
+                nums.append(int(p[2:] or "0", 16))
+            elif len(p) > 1 and p.startswith("0"):
+                nums.append(int(p, 8))
+            elif p.isdigit():
+                nums.append(int(p))
+            else:
+                return None
+        except ValueError:
+            return None
+    limits = {1: [2 ** 32], 2: [256, 2 ** 24], 3: [256, 256, 2 ** 16], 4: [256, 256, 256, 256]}[len(nums)]
+    if any(n >= lim for n, lim in zip(nums, limits)):
+        return None
+    val = 0
+    for n in nums[:-1]:
+        val = (val << 8) | n
+    val = (val << (8 * (4 - len(nums) + 1))) | nums[-1]
+    try:
+        return ipaddress.ip_address(val)
+    except ValueError:
+        return None
+
+
+_EMBEDDED_IP_RE = re.compile(r"(?<!\d)(\d{1,3})[.-](\d{1,3})[.-](\d{1,3})[.-](\d{1,3})(?!\d)")
+
+
+def _embedded_ips(host: str) -> List[ipaddress._BaseAddress]:
+    """萬用 DNS 服務（nip.io、sslip.io…）把 IP 寫在網域裡，例如 169.254.169.254.nip.io、10-0-0-1.sslip.io。"""
+    out: List[ipaddress._BaseAddress] = []
+    for m in _EMBEDDED_IP_RE.finditer(host or ""):
+        try:
+            out.append(ipaddress.ip_address(".".join(m.groups())))
+        except ValueError:
+            pass
+    return out
+
+
 def _resolve(host: str, resolver: Optional[Callable[[str], List[str]]] = None) -> List[str]:
     if resolver:
         return resolver(host)
@@ -172,6 +225,16 @@ def _resolve(host: str, resolver: Optional[Callable[[str], List[str]]] = None) -
         return sorted({ai[4][0] for ai in socket.getaddrinfo(host, None)})
     except Exception:
         return []
+
+
+def _system_proxy_configured() -> bool:
+    """這台電腦有沒有設定 Proxy（環境變數或 Windows「網際網路選項」）。"""
+    try:
+        import urllib.request
+        p = urllib.request.getproxies()
+        return bool(p.get("http") or p.get("https"))
+    except Exception:
+        return False
 
 
 def check_url(url: str, *, method: str = "GET", allow_private: bool = False, tool: str = "",
@@ -216,19 +279,23 @@ def check_url(url: str, *, method: str = "GET", allow_private: bool = False, too
     if host in _METADATA_HOSTS:
         return done(BLOCK, f"`{host}` 是雲端主機的中繼資料服務（拿得到主機憑證），一律禁止", "metadata")
 
-    try:
-        ips = [ipaddress.ip_address(host)]
-    except ValueError:
-        if host == "localhost" or host.endswith(_LOCAL_SUFFIXES):
-            ips = None
-        else:
-            resolved = _resolve(host, resolver)
-            ips = []
-            for a in resolved:
-                try:
-                    ips.append(ipaddress.ip_address(a.split("%")[0]))
-                except ValueError:
-                    pass
+    literal = _parse_ip_loose(host)
+    if literal is not None:
+        ips = [literal]
+    elif host == "localhost" or host.endswith(_LOCAL_SUFFIXES):
+        ips = None
+    else:
+        resolved = _resolve(host, resolver)
+        ips = list(_embedded_ips(host))
+        for a in resolved:
+            try:
+                ips.append(ipaddress.ip_address(a.split("%")[0]))
+            except ValueError:
+                pass
+        if not resolved and resolver is None and not _system_proxy_configured():
+            # 真的查 DNS 卻查不到：之後連線程式也會再查一次，結果可能不同（DNS rebinding），不放行。
+            # 例外：設了 Proxy 的網路（公司、學校常見）本機本來就查不到外部網域，由 Proxy 代查，照常放行
+            return done(BLOCK, f"查不到 `{host}` 的位址，無法確認它不是內網或中繼資料服務", "dns")
     kinds = {"private"} if ips is None else {_ip_kind(ip) for ip in ips}
     if "metadata" in kinds:
         return done(BLOCK, f"`{host}` 指向雲端中繼資料服務，一律禁止", "metadata")
@@ -259,6 +326,10 @@ _NET_CMD_RE = re.compile(
 _URL_IN_TEXT_RE = re.compile(r"""\b[a-z][a-z0-9+.-]*://[^\s'"`<>|;)]+""", re.I)
 _BARE_HOST_RE = re.compile(r"(?<![\w.-])(\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:internal|goog))(?![\w.-])",
                            re.I)
+# 其他寫法的主機：十六進位／十進位整數 IP、點分八進位，以及含 IP 的主機名稱（169.254.169.254.nip.io）
+_ALT_IP_TOKEN_RE = re.compile(
+    r"(?<![\w.-])(0x[0-9a-f]{1,8}|\d{8,10}|0\d{1,3}(?:\.0?\d{1,3}){3}|"
+    r"[a-z0-9-]*\d{1,3}[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3}(?:\.[a-z0-9-]+)+)(?![\w-])", re.I)
 
 
 def check_command(command: str, *, tool: str = "run_command") -> Decision:
@@ -273,14 +344,15 @@ def check_command(command: str, *, tool: str = "run_command") -> Decision:
     if not is_net:
         return Decision(ALLOW)
     enforced = mode() == "enforce"
-    # 1) 任何地方出現中繼資料位址就擋（包含沒寫 http:// 的寫法）
-    for h in _BARE_HOST_RE.findall(cmd):
-        h = h.lower()
-        try:
-            meta = ipaddress.ip_address(h) in _METADATA_IPS
-        except ValueError:
-            meta = h in _METADATA_HOSTS
-        if meta or h in _METADATA_HOSTS:
+    # 1) 任何地方出現中繼資料位址就擋（包含沒寫 http:// 的寫法、十進位／十六進位 IP、嵌在網域裡的 IP）
+    candidates = [h.lower() for h in _BARE_HOST_RE.findall(cmd)]
+    candidates += [t.lower() for t in _ALT_IP_TOKEN_RE.findall(cmd)]
+    for h in candidates:
+        ip = _parse_ip_loose(h)
+        meta = (ip is not None and ip in _METADATA_IPS) or h in _METADATA_HOSTS
+        if not meta:
+            meta = any(e in _METADATA_IPS for e in _embedded_ips(h))
+        if meta:
             d = Decision(BLOCK, f"指令要連雲端中繼資料服務 `{h}`（拿得到主機憑證），一律禁止", "metadata", h, enforced)
             _record(d, tool)
             return d
@@ -315,6 +387,7 @@ class FetchResult:
     headers: Dict[str, str] = field(default_factory=dict)
     truncated: bool = False
     hops: List[str] = field(default_factory=list)
+    content: bytes = b""          # 原始位元組（圖片等二進位檔用；text 是解碼後的文字）
 
 
 async def safe_get(client: Any, url: str, *, allow_private: bool = False, tool: str = "",
@@ -347,5 +420,5 @@ async def safe_get(client: Any, url: str, *, allow_private: bool = False, tool: 
             except LookupError:
                 text = bytes(buf).decode("utf-8", errors="replace")
             return FetchResult(url=cur, status_code=resp.status_code, text=text,
-                               headers=dict(resp.headers), truncated=truncated, hops=hops)
+                               headers=dict(resp.headers), truncated=truncated, hops=hops, content=bytes(buf))
     raise EgressBlocked(Decision(BLOCK, f"轉址超過 {MAX_REDIRECTS} 次，停止跟隨", "redirect", cur))

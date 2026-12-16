@@ -46,6 +46,18 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# Git for Windows 預設 core.autocrlf=true：checkout 會把文字檔的 LF 換成 CRLF，雜湊就對不上、DLC 被誤判成遭竄改。
+# 文字檔只差在換行符號時內容其實一模一樣（程式語意不變），可以接受；二進位檔（.dll／.pyd／.exe…）一律嚴格比對。
+_LINE_ENDING_TOLERANT = {".py", ".json", ".bat", ".ps1"}
+
+
+def _sha256_lf(path: Path) -> str:
+    try:
+        return _sha256_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
+    except OSError:
+        return ""
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -264,15 +276,28 @@ class HotUpdateManager:
                     enc_rel = (m_meta.get("entrypoints") or {}).get("encrypted") or "payload.enc"
                     has_enc = (folder / enc_rel).is_file()
                     has_raw_code = any(
-                        p.suffix.lower() in {".py", ".pyd", ".dll", ".exe", ".so"}
+                        p.suffix.lower() in {".py", ".pyw", ".pyc", ".pyo", ".pyd", ".dll", ".exe", ".so",
+                                             ".bat", ".cmd", ".ps1", ".vbs", ".js"}
                         for p in folder.rglob("*")
                         if p.is_file()
                     )
+                    mod_id = str(m_meta.get("id") or folder.name)
+                    # 沒有 signature.json 時，唯一的信任來源是「這個模組 ID 的 Ed25519 授權憑證」：
+                    # 載入時 payload.enc 還要用授權裡的金鑰做 AES-GCM 驗證解密，假的套件解不開。
+                    # 沒有這個 ID 的有效授權就不算通過（不能只憑 module.json 自己說要授權）。
+                    lic_ok = False
                     if has_enc and not has_raw_code and m_meta.get("requires_license"):
+                        try:
+                            from core.licensing import has_valid_dlc_license
+                            lic_ok = bool(has_valid_dlc_license(dlc_id=mod_id)[0])
+                        except Exception:
+                            lic_ok = False
+                    if lic_ok:
                         return {
                             "ok": True,
                             "verified": True,
-                            "module_id": m_meta.get("id", folder.name),
+                            "unsigned_encrypted": True,   # 沒有檔案簽章，靠授權＋AES-GCM 驗證
+                            "module_id": mod_id,
                             "version": m_meta.get("version", "1.0.0"),
                             "scheme": "AES-256-GCM+Ed25519",
                             "message": "受保護加密 DLC 套件驗證通過",
@@ -301,6 +326,7 @@ class HotUpdateManager:
 
         # 2. 掃描實際磁碟檔案，檢查是否有任何竄改、遺失或惡意側載之未列管 .py / .dll / .pyd
         actual_files: Dict[str, str] = {}
+        actual_paths: Dict[str, Path] = {}
         for root, dirs, files in os.walk(folder):
             dirs[:] = [d for d in dirs if d != "__pycache__" and not d.startswith(".")]
             for fname in sorted(files):
@@ -311,11 +337,15 @@ class HotUpdateManager:
                 if ext in VERIFIED_EXTENSIONS:
                     rel = str(fpath.relative_to(folder)).replace("\\", "/")
                     actual_files[rel] = _sha256_file(fpath)
+                    actual_paths[rel] = fpath
 
         for rel, exp_hash in expected_hashes.items():
             act_hash = actual_files.get(rel)
             if not act_hash:
                 return {"ok": False, "verified": False, "error": f"DLC 簽章驗證失敗：缺少列管檔案 `{rel}`"}
+            if act_hash != exp_hash and Path(rel).suffix.lower() in _LINE_ENDING_TOLERANT \
+                    and _sha256_lf(actual_paths[rel]) == exp_hash:
+                continue   # 只差在 Git 換行轉換（CRLF），內容相同
             if act_hash != exp_hash:
                 return {"ok": False, "verified": False, "error": f"DLC 簽章驗證失敗：檔案 `{rel}` 內容已被修改（雜湊不符）！"}
 

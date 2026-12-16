@@ -22,9 +22,18 @@ def loads_lenient_json(text: str) -> Any:
     try:
         return json.loads(text)
     except json.JSONDecodeError:
+        # 先把 Windows 路徑（磁碟機代號開頭的路徑、網路共用路徑）裡的反斜線全部補成 \\：
+        # 不然 \U、\b、\n、\t 會被當成跳脫字元，路徑變成亂碼或直接解析失敗
+        def _path(mm):
+            return re.sub(r"\\{1,2}", lambda _m: "\\\\", mm.group(0))
+        text = re.sub(r'(?<![A-Za-z])[A-Za-z]:(?:\\{1,2}[^\\"\s,}\]]+)+\\{0,2}', _path, text)
+
         def _fix(mm):
             nxt = mm.group(1)
-            return mm.group(0) if nxt and nxt in '\\"/bfnrtu' else "\\\\" + nxt
+            if nxt == "u":   # \u 後面一定要 4 位十六進位
+                tail = mm.string[mm.end():mm.end() + 4]
+                return mm.group(0) if re.fullmatch(r"[0-9a-fA-F]{4}", tail) else "\\\\" + nxt
+            return mm.group(0) if nxt and nxt in '\\"/bfnrt' else "\\\\" + nxt
         return json.loads(re.sub(r"\\(.?)", _fix, text, flags=re.S))
 
 

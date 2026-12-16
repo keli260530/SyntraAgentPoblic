@@ -50,6 +50,20 @@ _DESTRUCTIVE_RULES: List[Tuple[str, str]] = [
     (r"(?<![\w-])(add-type|invoke-command|icm)(?![\w-])", "動態編譯或遠端/腳本區塊執行"),
     (r"\[[\w.]+\]::", "直接呼叫 .NET 靜態方法"),
     (r"(?<![\w-])(set-mppreference|add-mppreference|remove-mppreference)(?![\w-])", "變更 Defender 設定"),
+    # Windows 內建、可以下載或執行遠端程式碼的系統工具（LOLBins）
+    (r"(?<![\w-])(mshta|rundll32|regsvr32|msiexec|bitsadmin|wscript|cscript|installutil|msbuild|regasm|regsvcs|"
+     r"cmstp|forfiles|pcalua|odbcconf|mavinject|msxsl|wmic|esentutl|expand|extrac32|makecab)(\.exe)?(?![\w-])",
+     "Windows 系統工具可下載或執行外部程式碼"),
+    (r"net\.webclient|downloadstring|downloadfile|downloaddata|uploadfile|uploadstring|uploaddata|"
+     r"system\.net\.http|new-object\s+-com(object)?", "用 .NET／COM 物件下載、上傳或執行"),
+    # PowerShell 會改變系統的動詞（Remove-LocalUser、New-LocalUser、Unblock-File、Send-MailMessage…）。
+    # 只讀或只影響這個殼層的少數例外放行：Set-Location、Start-Sleep、Set/New/Clear-Variable、Clear-Host、Write-Host/Output
+    (r"(?<![\w-])(?!(?:set-location|start-sleep|set-variable|new-variable|clear-variable|clear-host|set-strictmode)(?![\w-]))"
+     r"(add|clear|copy|move|new|remove|rename|reset|set|disable|enable|install|uninstall|register|unregister|restart|"
+     r"resume|start|stop|suspend|import|export|invoke|update|publish|unpublish|save|grant|revoke|block|unblock|protect|"
+     r"unprotect|mount|dismount|initialize|repair|restore|backup|send|edit|expand|compress|connect|disconnect|lock|"
+     r"unlock|deny|approve|submit)-[a-z]\w*",
+     "PowerShell 會改變系統或資料的指令"),
     # ---- Linux（bash）常見的破壞性指令 ----
     (r"(?<![\w-])(chmod|chown|chgrp|ln|touch|truncate|dd|shred|tee|install|unlink|mkfs(\.\w+)?|mount|umount|crontab|systemctl|service|useradd|userdel|usermod|passwd|sudo|su|apt(-get)?|yum|dnf|pacman|brew|snap)(?![\w-])", "修改檔案、權限或系統（Linux）"),
     (r"(?<![\w-])sed\s+(-[a-z]*i|--in-place)", "直接改寫檔案內容（sed -i）"),
@@ -136,7 +150,7 @@ SIMULATED_INPUT_HINT = ("不能用指令模擬按鍵或滑鼠（SendKeys、keybd
                         "也會繞過排隊用桌面與「不准打進使用者檔案」的保護。請改用 ui_type／ui_invoke（不必搶前景）、"
                         "type_text／computer_key（會排隊用桌面）；滑鼠操作有內建工具：點擊用 click_screen／ui_click，"
                         "按住拖曳（畫圖形、框選、移動、調整大小）用 computer_drag，滾輪用 computer_scroll；"
-                        "Word／Excel 的內容可用 office_write_section。這些工具都能用，不是做不到。")
+                        "Word／Excel 的內容可用 office_write_section；改現有 Word 檔（取代文字、加段落）用 edit_word_document。這些工具都能用，不是做不到。")
 
 
 def needs_approval(level: str, execution_mode: str) -> bool:

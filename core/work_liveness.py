@@ -80,8 +80,18 @@ def local_server_busy(base_url: str, sample_sec: float = 0.5) -> Optional[bool]:
     except Exception:
         return None
     hit = _SERVER_CACHE.get(port)
-    pid = hit[1] if hit and time.monotonic() - hit[0] < 60 else _listening_pid(port)
-    _SERVER_CACHE[port] = (time.monotonic(), pid)
+    if hit and time.monotonic() - hit[0] < 60 and hit[1]:
+        pid = hit[1]
+    else:
+        # 只在真的重新查過時才更新時間；命中快取不續命，否則 60 秒永遠不會到、伺服器重啟換了 pid 也查不到
+        pid = _listening_pid(port)
+        _SERVER_CACHE[port] = (time.monotonic(), pid)
+    try:
+        if pid and not psutil.pid_exists(pid):
+            pid = _listening_pid(port)
+            _SERVER_CACHE[port] = (time.monotonic(), pid)
+    except Exception:
+        pass
     if not pid:
         return None
     try:

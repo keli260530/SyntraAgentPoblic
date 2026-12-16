@@ -40,6 +40,7 @@ from core.user_profile_manager import user_profile_manager
 from core.i18n import t
 
 DLC_REDEEM_URL = "https://syntraagent.keli260530.workers.dev/#dlc-marketplace"
+OFFICE_FLOW_ON_SALE = False  # 官網上架後改 True，並同步按鈕上的售價
 
 
 class DlcManagerDialog(QDialog):
@@ -209,7 +210,7 @@ class DlcManagerDialog(QDialog):
         # 底部狀態列
         bottom_box = QHBoxLayout()
         self.lbl_summary = QLabel("載入中...")
-        self.lbl_summary.setStyleSheet("color: #64748b; font-size: 12px;")
+        self.lbl_summary.setStyleSheet("color: #94a3b8; font-size: 12px;")
         bottom_box.addWidget(self.lbl_summary)
         bottom_box.addStretch()
 
@@ -356,7 +357,7 @@ class DlcManagerDialog(QDialog):
 
         if not is_enabled:
             msg = locked_hint or f"⚪ 模組目前未啟用（啟用後即可展開並獨立控制旗下 {len(subfeatures)} 項子功能）"
-            lbl_locked = QLabel(f"<span style='color:#64748b; font-size:11.5px;'>{msg}</span>")
+            lbl_locked = QLabel(f"<span style='color:#94a3b8; font-size:11.5px;'>{msg}</span>")
             lbl_locked.setTextFormat(Qt.RichText)
             lbl_locked.setWordWrap(True)
             parent_layout.addWidget(lbl_locked)
@@ -442,7 +443,7 @@ class DlcManagerDialog(QDialog):
         lay.setSpacing(8)
 
         r1 = QHBoxLayout()
-        title = QLabel(f"<b style='font-size:14px; color:#f8fafc;'>🧩 {name}</b> <span style='color:#64748b; font-size:11px;'>v{ver}</span>")
+        title = QLabel(f"<b style='font-size:14px; color:#f8fafc;'>🧩 {name}</b> <span style='color:#94a3b8; font-size:11px;'>v{ver}</span>")
         r1.addWidget(title)
 
         if is_enabled:
@@ -491,7 +492,8 @@ class DlcManagerDialog(QDialog):
     def _render_store_suggestions(self, installed_addons):
         """如果還有官方熱門 DLC 尚未安裝，列在下方供一鍵獲取"""
         installed_ids = {a.get("id") for a in installed_addons}
-        if "office_flow" not in installed_ids:
+        # 官網還沒上架這個模組：上架並確認售價前不在軟體內推銷，避免商品／價格與官網不一致
+        if OFFICE_FLOW_ON_SALE and "office_flow" not in installed_ids:
             card = QFrame()
             card.setStyleSheet("""
                 QFrame {
@@ -513,7 +515,7 @@ class DlcManagerDialog(QDialog):
             lay.addLayout(r1)
 
             desc = QLabel("多代理自動清洗 Excel、Word、PDF 報表並自動產生簡報與郵件發送。隨選隨裝，未安裝不佔用空間。")
-            desc.setStyleSheet("color:#71717a; font-size:12px;")
+            desc.setStyleSheet("color:#94a3b8; font-size:12px;")
             lay.addWidget(desc)
             self.card_layout.addWidget(card)
 

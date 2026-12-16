@@ -17,6 +17,41 @@ def user_agent_for(url: str) -> str:
     return WIKIMEDIA_UA if _WIKIMEDIA_HOST_RE.search(host) else BROWSER_UA
 
 
+DYNAMIC_PAGE_MIN_CHARS = 200  # 正文少於這麼多字就當成動態網頁
+
+
+
+_STOPWORDS = {"the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "is", "how", "what", "with", "by"}
+
+
+def relevance_score(query: str, text: str) -> float:
+    """查詢裡的詞有幾成出現在標題＋摘要裡（0～1）。中文詞用兩字一組比對，容許詞序不同或少一兩個字。
+    搜尋引擎把程式當機器人時常回「假結果」（例如搜拉麵給牛仔褲），用這個把明顯不相關的丟掉。"""
+    t = (text or "").lower()
+    terms = [w for w in re.split(r"[\s,，、。:：;；!?？！()（）\"'「」]+", (query or "").lower())
+             if w and w not in _STOPWORDS and len(w) >= 2]
+    if not terms:
+        return 1.0
+    hit = 0.0
+    for w in terms:
+        if w in t:
+            hit += 1
+            continue
+        if any("\u4e00" <= ch <= "\u9fff" for ch in w) and len(w) >= 3:
+            grams = [w[k:k + 2] for k in range(len(w) - 1)]
+            frac = sum(1 for g in grams if g in t) / len(grams)
+            if len(w) > 6:
+                # \u6c92\u6709\u7a7a\u767d\u7684\u4e00\u6574\u53e5\u4e2d\u6587\uff08\u300c\u53f0\u5317\u8eca\u7ad9\u9644\u8fd1\u8a55\u50f9\u6700\u9ad8\u7684\u62c9\u9eb5\u5e97\u300d\uff09\uff1a\u5f88\u591a\u5169\u5b57\u7d44\u662f\u865b\u8a5e\u6216\u8de8\u8a5e\u7684\u7d44\u5408\uff0c
+                # \u6a19\u984c\u4e0d\u53ef\u80fd\u5168\u90e8\u51fa\u73fe\uff1b\u547d\u4e2d\u4e09\u6210\u4ee5\u4e0a\u5c31\u7b97\u76f8\u95dc\uff0c\u4e26\u4f9d\u6bd4\u4f8b\u7d66\u5206
+                if frac >= 0.3:
+                    hit += min(1.0, frac / 0.5)
+            elif frac >= 0.5:
+                hit += frac
+    return hit / len(terms)
+
+
+RELEVANCE_MIN = 0.5
+
 class WebAuditor:
     """
     透明上網研究與即時通報模組：
@@ -199,6 +234,20 @@ class WebAuditor:
                 record["redirects"] = resp.hops
             self._notify(record)
 
+            # 幾乎沒有文字＝要跑 JavaScript 才有內容的動態網頁（地圖、店家評分、商品、行情常見）。
+            # 實測：只給一般提示時模型會一直換關鍵字搜尋、最後叫使用者自己去查；這裡直接講清楚下一步。
+            if len(clean_text.strip()) < DYNAMIC_PAGE_MIN_CHARS:
+                return {
+                    "ok": True,
+                    "url": str(resp.url),
+                    "title": title,
+                    "content": sanitized_full,
+                    "verified": False,
+                    "dynamic_page": True,
+                    "next_step": (f"⚠️ 這一頁只讀到 {len(clean_text.strip())} 個字：它是開啟後才用程式載入內容的動態網頁，"
+                                  "web_fetch 讀不到。下一步請直接用 browser_navigate 開這個網址，等它載入後用 browser_extract 讀"
+                                  "（地圖的店名、評分、地址，購物網站的商品與價格都在那裡）。不要再換關鍵字搜尋，也不要叫使用者自己去查。"),
+                }
             return {
                 "ok": True,
                 "url": str(resp.url),
@@ -303,6 +352,76 @@ class WebAuditor:
                 out.append({"title": r_title, "url": r_href, "snippet": r_snip, "source": "bing"})
         return out
 
+    @staticmethod
+    def _unwrap_redirect(href: str) -> str:
+        """搜尋引擎的跳轉網址還原成真正網址（DuckDuckGo 的 uddg=、Yahoo 的 /RU=）。"""
+        h = (href or "").strip()
+        if h.startswith("//"):
+            h = "https:" + h
+        try:
+            if "uddg=" in h:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(h).query)
+                if qs.get("uddg"):
+                    return qs["uddg"][0]
+            m = re.search(r"/RU=([^/]+)/", h)
+            if m:
+                return urllib.parse.unquote(m.group(1))
+        except Exception:
+            pass
+        return h
+
+    async def _search_html_engine(self, client: httpx.AsyncClient, url: str, source: str, item_sel: str,
+                                  link_sel: str, snip_sel: str, limit: int = 6) -> List[Dict[str, str]]:
+        """通用的搜尋結果頁解析：拿不到（被擋、驗證頁、格式改了）就回空清單，不會出錯。"""
+        resp = await client.get(url)
+        if resp.status_code >= 400 or resp.status_code == 202:
+            return []
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(resp.text, "html.parser")
+        out: List[Dict[str, str]] = []
+        for item in soup.select(item_sel):
+            a_tag = item.select_one(link_sel) if link_sel else item
+            if not a_tag:
+                continue
+            href = self._unwrap_redirect(a_tag.get("href") or "")
+            title = a_tag.get_text(" ", strip=True)
+            snip_tag = item.select_one(snip_sel) if snip_sel else None
+            snip = snip_tag.get_text(" ", strip=True) if snip_tag else ""
+            if title and href.startswith(("http://", "https://")):
+                out.append({"title": title, "url": href, "snippet": snip, "source": source})
+            if len(out) >= limit:
+                break
+        return out
+
+    async def _search_ddg_lite(self, client: httpx.AsyncClient, query: str, limit: int = 6) -> List[Dict[str, str]]:
+        q = urllib.parse.quote_plus(query)
+        # lite 版是表格：連結在 a.result-link，摘要在下一列的 td.result-snippet
+        resp = await client.get(f"https://lite.duckduckgo.com/lite/?q={q}")
+        if resp.status_code >= 400 or resp.status_code == 202:
+            return []
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(resp.text, "html.parser")
+        links = soup.select("a.result-link")
+        snips = soup.select("td.result-snippet")
+        out: List[Dict[str, str]] = []
+        for k, a_tag in enumerate(links[:limit]):
+            href = self._unwrap_redirect(a_tag.get("href") or "")
+            title = a_tag.get_text(" ", strip=True)
+            snip = snips[k].get_text(" ", strip=True) if k < len(snips) else ""
+            if title and href.startswith(("http://", "https://")):
+                out.append({"title": title, "url": href, "snippet": snip, "source": "duckduckgo-lite"})
+        return out
+
+    async def _search_yahoo(self, client: httpx.AsyncClient, query: str, limit: int = 6) -> List[Dict[str, str]]:
+        q = urllib.parse.quote_plus(query)
+        return await self._search_html_engine(client, f"https://tw.search.yahoo.com/search?p={q}", "yahoo",
+                                              "div.algo", "h3 a, div.compTitle a", "div.compText, p", limit)
+
+    async def _search_mojeek(self, client: httpx.AsyncClient, query: str, limit: int = 6) -> List[Dict[str, str]]:
+        q = urllib.parse.quote_plus(query)
+        return await self._search_html_engine(client, f"https://www.mojeek.com/search?q={q}", "mojeek",
+                                              "ul.results-standard li", "a.title", "p.s", limit)
+
     async def _search_wikipedia(self, client: httpx.AsyncClient, query: str, limit: int = 3) -> List[Dict[str, str]]:
         encoded_q = urllib.parse.quote_plus(query)
         # 依查詢是否含中文字元決定優先查 zh.wikipedia 或 en.wikipedia
@@ -324,8 +443,20 @@ class WebAuditor:
                 out.append({"title": str(t), "url": u, "snippet": str(d or ""), "source": "wikipedia"})
         return out
 
+    def record_search(self, query: str, purpose: str, results: List[Dict[str, Any]], engine: str) -> None:
+        """其他搜尋管道（服務商搜尋、使用者瀏覽器）的結果也記進網路活動紀錄，使用者看得到 AI 搜了什麼。"""
+        lines = [f"• {r.get('title', '')}: {str(r.get('snippet', ''))[:90]}" for r in (results or [])[:4]]
+        self._notify({
+            "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+            "action": "WEB_SEARCH", "url": "", "query": query, "purpose": purpose,
+            "title": f"🔍 搜尋：{query}（{engine}）",
+            "summary": "\n".join(lines) if lines else "沒有結果",
+            "results_count": len(results or []), "sources_used": [engine],
+        })
+
     async def search_web(self, query: str, purpose: str = "搜尋問題解答與參考資訊") -> Dict[str, Any]:
-        """多來源並行網路搜尋（DuckDuckGo + Bing + Wikipedia OpenSearch），自動去重與跨來源加權排序。"""
+        """爬蟲備援：多個搜尋引擎並行（DuckDuckGo、DuckDuckGo Lite、Bing、Yahoo、Mojeek、Wikipedia），
+        去重、跨來源加權，並丟掉跟查詢無關的假結果。被擋的引擎直接略過，不嘗試繞過驗證。"""
         import asyncio
         from core import egress_gateway as eg
         d = eg.check_text(query, tool="web_search")
@@ -346,6 +477,9 @@ class WebAuditor:
                 raw_batches = await asyncio.gather(
                     self._search_duckduckgo(client, query, limit=6),
                     self._search_bing(client, query, limit=6),
+                    self._search_ddg_lite(client, query, limit=6),
+                    self._search_yahoo(client, query, limit=6),
+                    self._search_mojeek(client, query, limit=6),
                     self._search_wikipedia(client, query, limit=3),
                     return_exceptions=True,
                 )
@@ -362,7 +496,7 @@ class WebAuditor:
                     norm_u = self._normalize_search_url(item.get("url", ""))
                     if not norm_u:
                         continue
-                    base_score = (10 - min(rank, 9)) + (1.5 if src in ("duckduckgo", "bing") else 0.5)
+                    base_score = (10 - min(rank, 9)) + (0.5 if src == "wikipedia" else 1.5)
                     if norm_u not in merged:
                         merged[norm_u] = {
                             "title": item["title"],
@@ -379,6 +513,12 @@ class WebAuditor:
                         if len(item.get("snippet", "")) > len(entry.get("snippet", "")):
                             entry["snippet"] = item["snippet"]
 
+            dropped_irrelevant = 0
+            for key in list(merged):
+                m = merged[key]
+                if relevance_score(query, f"{m['title']} {m.get('snippet', '')}") < RELEVANCE_MIN:
+                    del merged[key]
+                    dropped_irrelevant += 1
             ranked = sorted(merged.values(), key=lambda x: x["_score"], reverse=True)[:8]
             results = [
                 {"title": r["title"], "url": r["url"], "snippet": r["snippet"], "sources": r["sources"]}
@@ -410,11 +550,20 @@ class WebAuditor:
             sanitized = self.security_guard.sanitize_untrusted_content(
                 formatted or "無搜尋結果", source_label=f"WebSearch:{query}"
             )
+            if not results:
+                why = (f"搜尋引擎回了 {dropped_irrelevant} 筆跟查詢無關的結果（多半是把程式當成機器人給的假結果），已全部丟掉"
+                       if dropped_irrelevant else "所有搜尋引擎都拒絕或沒有回結果")
+                return {"ok": False, "query": query, "purpose": purpose, "results": [],
+                        "dropped_irrelevant": dropped_irrelevant, "sources_used": sources_used,
+                        "error": f"爬蟲備援也找不到：{why}。",
+                        "next_step": "不要再重複搜尋。改用 find_places（找店家地點）、browser_navigate 直接打開相關網站，"
+                                     "或告訴使用者目前搜尋不能用、請稍後再試。"}
             return {
                 "ok": True,
                 "query": query,
                 "purpose": purpose,
                 "results": results,
+                "dropped_irrelevant": dropped_irrelevant,
                 "sources_used": sources_used,
                 "summary": summary_text,
                 "content": sanitized,

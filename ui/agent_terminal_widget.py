@@ -115,9 +115,9 @@ class AgentTerminalWidget(QWidget):
     def _on_event(self, event: str, text: str, by: str):
         if event == "cmd":
             who = "你" if by == "user" else self.name_of(by) if by else ""
-            tag = f"<span style='color:#64748b'>[{self._esc(who)}]</span> " if who else ""
+            tag = f"<span style='color:#94a3b8'>[{self._esc(who)}]</span> " if who else ""
             first, *rest = text.splitlines() or [""]
-            more = f"<span style='color:#64748b'> …（+{len(rest)} 行）</span>" if rest else ""
+            more = f"<span style='color:#94a3b8'> …（+{len(rest)} 行）</span>" if rest else ""
             self._append(f"{tag}<span style='color:#38bdf8'>PS&gt;</span> "
                          f"<span style='color:#f8fafc'>{self._esc(first)}</span>{more}")
         elif event == "out":

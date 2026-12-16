@@ -59,23 +59,51 @@ TOOL_SPECS: List[Dict[str, Any]] = [
          "app": {"type": "string", "description": "只看某個軟體（可留空看全部最近的更新）"}}}},
     {"name": "write_text_file",
      "description": "建立或覆寫一個文字檔（程式碼 .py/.js、筆記 .txt/.md、表格 .csv 等），並可直接用指定軟體開啟。"
-                    "路徑是 .docx 時 content 寫 Markdown，會直接產生排好版的 Word 文件（標題、表格、清單）；"
-                    "是 .xlsx 時 content 寫 Markdown 表格或 CSV，會產生 Excel 活頁簿。都不需要開 Office。"
+                    "路徑是 .docx 時 content 寫 Markdown，會直接產生專業排版的 Word 文件：只有一個「# 標題」＋下一行副標＝封面大標題、"
+                    "## ### 章節、一行「[目錄]」＝自動目錄（含頁碼）、表格（自動表頭底色、數字靠右、合計列加粗）、"
+                    "```chart 區塊＝Word 原生圖表（寫法同簡報）、![說明](本機圖片)＝圖片加圖說、「> **注意**：…」＝提示框、"
+                    "- [ ] 核取清單、[連結](https://…)、一行「[分頁]」＝換頁；頁尾自動頁碼。報告／企劃書／講義用這個（page=A4-landscape 橫式）；"
+                    "是 .xlsx 時 content 寫 Markdown 表格或 CSV，會產生有格式的 Excel 活頁簿（不需要開 Office）："
+                    "「## 名稱」開新工作表、「# 標題」是工作表大標題；「=」開頭是公式（例如 =SUM(B2:B5)、=C2/B2-1）。"
+                    "公式的儲存格位置一律以「表格本身」計算：表頭是第 1 列、第一個資料列是第 2 列、第一欄是 A（標題、說明佔的列程式會自動換算）；"
+                    "引用別的工作表寫 '工作表名稱'!B2，指那張工作表第一個表格的同一格；"
+                    "1,234／12%／NT$1,200／2026-01-05 會自動變成千分位、百分比、金額、日期格式；合計／總計列自動加粗。"
+                    "要圖表就在表格下面加 ```chart 區塊（type: column/bar/line/pie/doughnut/area/scatter、title:、"
+                    "可選 series: 欄名, 欄名、categories: 欄名、x_title:、y_title:），圖表引用該表格的儲存格，合計列不畫進去。"
                     "是 .pdf 時 content 寫 Markdown（或完整 HTML），用電腦內建的 Edge／Chrome 直接印成 PDF，不必安裝任何套件："
                     "page 選 A4／A4-landscape／16:9（簡報、企劃書用 16:9，每個「# 標題」或「---」開新的一頁），"
                     "page_numbers=true 在每頁右下角加 PAGE 01 頁碼；圖可寫 ```flow（每行 A -> B -> C）畫架構／流程圖、"
                     "```sequence（每行 甲 -> 乙: 訊息，回覆用 -->）畫時序圖（常見的 ```mermaid flowchart／sequenceDiagram 也會自動畫出），或直接放 <svg>、<img src=\"本機圖片\">。"
                     "已經有寫好的 .md／.html 檔時用 source_path 指定它，content 留空即可。結果會回報實際頁數，"
                     "若提醒某頁太擠被擠成兩頁，要精簡後重寫。"
+                    "是 .pptx 時產生 PowerPoint 簡報（使用者要「簡報／PPT／投影片」或之後要自己改時用這個）：content 寫 Markdown，"
+                    "每頁用「---」或「# 標題」分開；第一頁「# 標題」＋副標是封面，只有「# 章節名」的頁是章節頁，「# 謝謝」是結尾頁。"
+                    "程式依內容自動選設計版型，寫法決定版型（要做出專業設計感就多用，不要整份都是條列）："
+                    "數字重點寫「- **87%**：說明」2～4 點→大數字卡；觀念／原因／特色寫「- 🔍 **小標**：一句說明」2～6 點→圖示卡片；"
+                    "標題有「流程／步驟／階段／時程」的編號清單→流程圖；標題「議程／目錄」→議程頁；"
+                    "兩～三個「## 方案A」「## 方案B」各帶條列→對照欄；只有「> 引言」＋「— 出處」→引言頁；只有一句話→大字頁；"
+                    "任一頁加一行「重點：…」→頁面下方重點提示框；也可在該頁寫一行「layout: cards」等指定。"
+                    "照片讓簡報有質感：先用 find_images 找可合法使用的照片（拿到本機路徑），封面放一張→右半滿版照片；"
+                    "一頁只有標題＋一張照片（可加一句說明）→滿版大圖；條列＋一張照片→左文右滿版照片；"
+                    "照片的 credit（圖片來源）寫進該頁 Note:。使用者要「有照片」時，8 頁左右的簡報至少放 3～4 張（封面＋重點頁），每個主題各找一次圖。"
+                    "一般頁寫條列（每頁 3～6 點、每點一句話）、表格、![說明](本機圖片路徑)、"
+                    "圖表用 ```chart 區塊（type: bar/column/line/pie/doughnut/area/stacked、title:、categories: A, B, C，"
+                    "之後每行「系列名: 1, 2, 3」）；條列和圖表／表格同一頁會自動左文右圖；每頁都寫「Note: …」講者備忘稿（要講的話）。"
+                    "好簡報：封面→議程→每章先章節頁→每頁一個重點、標題寫結論句（例：「導入後工時少 62%」而不是「工時」）→數據用圖表→結尾頁。"
+                    "版面、配色（theme：blue/green/orange/purple/gray/teal/rose/dark）、字級都由程式處理，不要自己寫樣式；"
+                    "結果有 warnings（某頁太擠）就照提醒拆頁、用 overwrite=true 重寫。"
                     "要「在 VS Code／記事本新增檔案並寫內容」時用這個一步完成，不要截圖打字。會先請使用者同意。",
      "parameters": {"type": "object", "properties": {
          "path": {"type": "string", "description": "完整檔案路徑，可用 %USERPROFILE% 或 ~，例如 %USERPROFILE%\\Desktop\\hello_world.py"},
          "content": {"type": "string", "description": "檔案的完整內容"},
-         "open_in": {"type": "string", "description": "寫完後用哪個軟體開啟：vscode、cursor、notepad、excel… 留空則不開啟"},
+         "open_in": {"type": "string", "description": "寫完後用哪個軟體開啟：vscode、cursor、notepad、excel… 留空則不開啟。"
+                                                     "只有使用者要求打開時才填；之後還要改的檔案先不要開（開著的 Office 檔會被鎖住、無法覆寫）"},
          "overwrite": {"type": "boolean", "description": "檔案已存在時是否覆寫，預設 false"},
-         "page": {"type": "string", "enum": ["A4", "A4-landscape", "16:9"], "description": "只用於 .pdf：版面，預設 A4"},
+         "page": {"type": "string", "enum": ["A4", "A4-landscape", "16:9"], "description": "只用於 .pdf／.docx：版面，預設 A4"},
          "page_numbers": {"type": "boolean", "description": "只用於 .pdf：每頁（封面除外）加 PAGE 01 頁碼"},
-         "source_path": {"type": "string", "description": "只用於 .pdf：把這個現有的 .md／.html／.txt 檔轉成 PDF（content 可留空）"}},
+         "source_path": {"type": "string", "description": "只用於 .pdf／.pptx：把這個現有的 .md／.html／.txt 檔轉成 PDF 或簡報（content 可留空）"},
+         "theme": {"type": "string", "enum": ["blue", "green", "orange", "purple", "gray", "teal", "rose", "dark"], "description": "只用於 .pptx：配色，預設 blue（科技感可用 dark）"},
+         "footer": {"type": "string", "description": "只用於 .pptx：每頁左下角的頁尾文字（例如公司或課程名稱），可留空"}},
          "required": ["path", "content"]}},
     {"name": "manage_files",
      "description": "管理本機檔案與資料夾（Windows 原生，不必用指令）：mkdir 建立資料夾、move 搬移（可一次搬多個到某資料夾）、"
@@ -89,11 +117,28 @@ TOOL_SPECS: List[Dict[str, Any]] = [
          "overwrite": {"type": "boolean", "description": "目的地已有同名項目時是否取代（舊的會進資源回收筒），預設 false"}},
          "required": ["action"]}},
     {"name": "open_file_in_app",
-     "description": "用指定軟體開啟檔案或資料夾，例如用 VS Code 開啟 .py 檔或專案資料夾、用檔案總管打開資料夾。",
+     "description": "開啟檔案或資料夾。app 留空（或填「預設」）＝用使用者電腦上這種檔案的預設程式開（優先這樣做）；"
+                    "使用者指定軟體時才填 app，例如用 VS Code 開啟 .py 檔或專案資料夾、用檔案總管打開資料夾。",
      "parameters": {"type": "object", "properties": {
          "path": {"type": "string", "description": "檔案或資料夾的完整路徑"},
-         "app": {"type": "string", "description": "軟體名稱，例如 vscode、notepad、explorer、word"}},
-         "required": ["path", "app"]}},
+         "app": {"type": "string", "description": "軟體名稱，例如 vscode、notepad、explorer、word；留空＝預設程式"}},
+         "required": ["path"]}},
+    {"name": "list_default_apps",
+     "description": "查使用者的「預設程式」設定：每種檔案（副檔名）或網址（browser）目前交給誰處理"
+                    "（Windows 預設／挑選的程式／使用者自己的技能），以及這台電腦上能開它的程式與可用技能。"
+                    "使用者問「某種檔案用什麼開」或要改預設程式前先查這個。",
+     "parameters": {"type": "object", "properties": {
+         "kinds": {"type": "array", "items": {"type": "string"},
+                   "description": "要看候選程式的副檔名，例如 [\".docx\", \".pdf\", \"browser\"]；省略只列已自訂的設定"}}}},
+    {"name": "set_default_app",
+     "description": "改使用者的預設程式設定（會先問使用者同意）：某種檔案或網址以後交給 Windows 預設、"
+                    "這台電腦上的某個程式，或使用者自己做的技能。只在使用者明確要求時使用。",
+     "parameters": {"type": "object", "properties": {
+         "kind": {"type": "string", "description": "副檔名（例如 .docx）或 browser（網址）"},
+         "type": {"type": "string", "enum": ["windows", "app", "skill"],
+                  "description": "windows＝照 Windows 設定；app＝指定程式；skill＝使用者的技能"},
+         "name": {"type": "string", "description": "app：程式名稱（從 list_default_apps 的候選挑）；skill：技能名稱"}},
+         "required": ["kind", "type"]}},
     {"name": "read_app_help",
      "description": "讀某個軟體在這台電腦上的說明：指令列說明（例如 code --help）或安裝資料夾裡的說明檔，並存進知識庫。"
                     "不熟悉某個軟體、手冊沒寫到時先讀這個。",
@@ -136,7 +181,9 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                       "description": "寫在哪裡：cursor（預設，游標位置）；end＝接在目前文件最後面（使用者說「在下面／後面加上」時用）"}},
          "required": ["app", "text"]}},
     {"name": "office_write_section",
-     "description": "在 Word／Excel 文件裡只寫「某一節／某張工作表」：Word 依標題找到那一節（沒有就在最後新增），"
+     "description": "（只是要改硬碟上現有的 Word 檔——取代文字、在最後加一段、插入或拿掉段落——請用 edit_word_document，"
+                    "不用先開 Word，一步完成。）"
+                    "在 Word／Excel 文件裡只寫「某一節／某張工作表」：Word 依標題找到那一節（沒有就在最後新增），"
                     "Excel 依工作表名稱（沒有就新增）從指定儲存格填一整塊。不動游標、不用切換視窗，"
                     "多個代理可以同時各寫各的段落。Markdown 會轉成真的標題、表格、清單。"
                     "要改某個檔案時一定要給 path（沒開會自動開那個檔案，不會寫到別的文件）；要存回檔案加 save=true。"
@@ -153,6 +200,20 @@ TOOL_SPECS: List[Dict[str, Any]] = [
          "cell": {"type": "string", "description": "Excel 左上角儲存格，例如 B2（省略＝A1，且 replace 會先清空這張工作表）"},
          "level": {"type": "integer", "description": "Word 新增標題時用第幾級標題，預設 2"}},
          "required": ["app", "section", "content"]}},
+    {"name": "edit_word_document",
+     "description": "直接修改現有的 Word 檔（.docx），不用開 Word、不動游標、不搶畫面，格式（字型、粗體、表格、頁首頁尾）保留原樣。"
+                    "改既有 Word 檔一律優先用這個，不要開 Word 用鍵盤 Ctrl+H 取代、也不要整份重寫。"
+                    "actions 照順序執行：{\"replace\": \"舊字\", \"with\": \"新字\"}（全部取代；字被拆成不同格式也找得到；"
+                    "可加 \"expect\": 次數 檢查）、{\"append\": \"Markdown\"}（接在文件最後面）、"
+                    "{\"insert_after\": \"某段落裡的字\", \"text\": \"Markdown\"}、{\"insert_before\": …, \"text\": …}、"
+                    "{\"delete\": \"某段落裡的字\"}（拿掉那一段；加 \"all\": true 拿掉全部符合的）。"
+                    "有任何一個動作找不到就整個不改，並說明找不到什麼。結果的 preview 是改完後的段落，回報前對照確認。"
+                    "檔案正在 Word 裡開著：沒改過會先關掉、改完再打開；有未存檔的修改就不會動，請使用者先存檔。",
+     "parameters": {"type": "object", "properties": {
+         "path": {"type": "string", "description": ".docx 檔案完整路徑"},
+         "actions": {"type": "array", "items": {"type": "object"},
+                     "description": "要做的修改，照順序執行（見工具說明）"}},
+         "required": ["path", "actions"]}},
     {"name": "read_app_document",
      "description": "讀出軟體目前開著的檔案、程式碼或文件完整內容（任何軟體皆適用；若省略 app 則自動鎖定桌面／工作列上開啟著檔案的使用者視窗）。"
                     "會自動結合視窗標題與作業系統程序資訊解析出實際開啟的實體檔案路徑（讀出無損完整程式碼／文字與行號，並附基礎語法檢查），"
@@ -195,6 +256,36 @@ def expand_path(raw: str) -> str:
     return os.path.normpath(p) if p else ""
 
 
+def _keep_text_conventions(path: str, content: str) -> bytes:
+    """覆寫既有文字檔時沿用原檔慣例：BOM（UTF-8／UTF-16）、換行格式（CRLF／LF）、結尾是否有換行。
+    模型讀檔後改字再寫回，常把最後的換行丟掉或把 LF 變 CRLF，讓「只改一個詞」變成整檔差異。"""
+    try:
+        old = Path(path).read_bytes()
+    except OSError:
+        old = b""
+    if old.startswith((b"\xff\xfe", b"\xfe\xff")):
+        enc, bom = "utf-16", b""          # utf-16 編碼會自己寫 BOM
+        try:
+            old_text = old.decode("utf-16")
+        except UnicodeDecodeError:
+            old_text = ""
+    else:
+        bom = b"\xef\xbb\xbf" if old.startswith(b"\xef\xbb\xbf") else b""
+        enc = "utf-8"
+        old_text = old.decode("utf-8", errors="replace")
+    text = content.replace("\r\n", "\n")
+    if old_text:
+        had_nl = old_text.endswith(("\n", "\r"))
+        if had_nl and text and not text.endswith("\n"):
+            text += "\n"
+        elif not had_nl and text.endswith("\n") and not text.endswith("\n\n"):
+            text = text[:-1]
+    newline = "\r\n" if ("\r\n" in old_text or not old_text) else "\n"
+    if newline != "\n":
+        text = text.replace("\n", newline)
+    return bom + text.encode(enc)
+
+
 def _check_write_path(path: str) -> Optional[str]:
     if not path or not os.path.isabs(path):
         return "請給完整的絕對路徑（例如 %USERPROFILE%\\Desktop\\hello_world.py）。"
@@ -214,19 +305,111 @@ def _app_display_name(app: str) -> str:
     return pb["name"] if pb else app
 
 
-def _resolve_launcher(app: str) -> Optional[List[str]]:
-    """回傳開啟檔案用的命令前段（例如 [Code.exe 路徑]）；找不到回傳 None。"""
+DEFAULT_APP = "__default__"   # 交給 Windows 用這種檔案的預設程式開（os.startfile）
+SKILL_APP = "__skill__"       # 使用者把這種檔案的預設處理方式設成自己的技能：[SKILL_APP, 技能名稱]
+_DEFAULT_WORDS = {"", "default", "預設", "預設程式", "預設軟體", "系統預設", "預設應用程式", "auto"}
+
+
+def _default_handler_exe(path: str) -> Optional[str]:
+    """這個檔案在使用者電腦上的預設開啟程式（exe 完整路徑）；查不到回傳 None。
+    用 AssocQueryString 問系統，不解析登錄檔文字、不看語系。"""
+    if not path or os.name != "nt" or os.path.isdir(path):
+        return None
+    ext = os.path.splitext(path)[1]
+    if not ext:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        fn = ctypes.windll.shlwapi.AssocQueryStringW
+        fn.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                       wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        size = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(size.value)
+        # ASSOCF_NOTRUNCATE=0x20, ASSOCSTR_EXECUTABLE=2
+        if fn(0x20, 2, ext, None, buf, ctypes.byref(size)) == 0 and buf.value:
+            exe = buf.value
+            return exe if os.path.isfile(exe) else None
+    except Exception:
+        return None
+    return None
+
+
+def _exe_names(exe: str) -> List[str]:
+    """exe 的檔名主幹＋檔案描述／產品名稱（例如 WINWORD、Microsoft Word），用來比對使用者說的軟體名稱。"""
+    out = [os.path.splitext(os.path.basename(exe))[0]]
+    try:
+        import win32api
+        tr = win32api.GetFileVersionInfo(exe, r"\VarFileInfo\Translation")
+        if tr:
+            lang, cp = tr[0]
+            for field in ("FileDescription", "ProductName"):
+                v = win32api.GetFileVersionInfo(exe, f"\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}")
+                if v:
+                    out.append(str(v))
+    except Exception:
+        pass
+    return out
+
+
+def _app_matches_exe(app: str, exe: str) -> bool:
+    """使用者說的軟體（word、Excel、記事本…）是不是就是這個 exe。"""
+    key = app_playbooks.find_app(app) or ""
+    own = _norm_app(app)
+    display = _app_display_name(app)
+    # 模糊對到的軟體鍵比使用者說的名字短、又被包含在裡面（wordpad → word）：那是別的軟體，不能拿來比
+    if key and own and _norm_app(key) != own and _norm_app(key) in own:
+        key, display = "", ""
+    wants = {_norm_app(x) for x in (app, key, display) if x}
+    wants.discard("")
+    for n in _exe_names(exe):
+        nn = _norm_app(n)
+        # 反方向（exe 名稱包含在使用者說的名字裡）只認「結尾」：visualstudiocode ⊃ code 可以，
+        # wordpad 開頭是 word 不行（那是另一個軟體）
+        if nn and any(w == nn or (len(w) >= 3 and w in nn) or (len(nn) >= 3 and w.endswith(nn)) for w in wants):
+            return True
+    return False
+
+
+def _norm_app(s: str) -> str:
+    s = re.sub(r"(?i)^microsoft\s*|\.exe$", "", (s or "").strip())
+    return re.sub(r"[\s_\-\.]+", "", s).lower()
+
+
+def _resolve_launcher(app: str, path: str = "") -> Optional[List[str]]:
+    """回傳開啟檔案用的命令前段（例如 [Code.exe 路徑]）；[DEFAULT_APP] 代表用系統預設程式開；找不到回傳 None。
+    使用者沒指定、或指定的軟體就是這種檔案的預設程式 → 一律用預設程式開（尊重使用者自己的選擇）。"""
+    if (app or "").strip().lower() in _DEFAULT_WORDS:
+        if not (path and os.path.exists(path)):
+            return None
+        # 使用者在「預設程式」設定裡指定過：技能／挑選的程式；沒指定＝Windows 預設
+        from . import default_apps
+        pref = default_apps.get(path) if not os.path.isdir(path) else {"type": "windows"}
+        if pref.get("type") == "skill":
+            return [SKILL_APP, str(pref.get("name") or "")]
+        if pref.get("type") == "app" and os.path.isfile(str(pref.get("exe") or "")):
+            return [str(pref["exe"])]
+        return [DEFAULT_APP]
     key = app_playbooks.find_app(app) or (app or "").lower()
     if key == "explorer":
         return ["explorer.exe"]
     if key == "notepad":
         return ["notepad.exe"]
+    default_exe = _default_handler_exe(path)
+    if default_exe and _app_matches_exe(app, default_exe):
+        return [DEFAULT_APP]
     name = _app_display_name(app)
     try:
         from . import app_launcher
         from .desktop_controller import DesktopController
         registry = DesktopController._registry_software(None)  # 只讀登錄檔，不需實例狀態
-        for item in app_launcher.filter_inventory(app_launcher.merged_inventory(registry), name):
+        scored = app_launcher.filter_inventory_scored(app_launcher.merged_inventory(registry), name)
+        best = scored[0][0] if scored else None
+        # 只看最相符的那一層，而且要名稱真的對得上（0～4：完全相同／別名／單字／開頭／包含）。
+        # 以前會一路往下找到第一個有 exe 的項目，曾把「Word」對到 msedge.exe（Edge 把 .docx 當下載）。
+        for s, item in scored:
+            if s != best or s > 4:
+                break
             exe = app_launcher._usable_exe(item.get("launch_target", ""))
             if exe:
                 return [exe]
@@ -241,7 +424,51 @@ def _resolve_launcher(app: str) -> Optional[List[str]]:
     return None
 
 
+async def _set_default_app(brain, args: Dict[str, Any]) -> Dict[str, Any]:
+    """改預設程式是長期設定：一律先問使用者。"""
+    from . import default_apps
+    kind = default_apps.normalize_kind(str(args.get("kind") or ""))
+    ctype = str(args.get("type") or "").strip().lower()
+    target = str(args.get("name") or "").strip()
+    if not kind:
+        return {"ok": False, "error": "請指定副檔名（例如 .docx）或 browser。"}
+    what = {"windows": "Windows 設定裡的預設程式", "app": f"程式「{target}」",
+            "skill": f"你的技能「{target}」"}.get(ctype, ctype)
+    label = "網址" if kind == default_apps.BROWSER else f"{kind} 檔案"
+    guard = getattr(brain, "security_guard", None)
+    if guard is not None and hasattr(guard, "request_user_approval"):
+        approved, msg = await guard.request_user_approval(
+            risk_level="MEDIUM_RISK",
+            title=f"Syntra 想要：把{label}的預設處理方式改成{what}",
+            reason=f"以後 AI 開{label}時會改用{what}。可隨時在 設定 → 預設程式 改回。",
+            action_payload={"action": "set_default_app", "args": {"kind": kind, "type": ctype, "name": target}},
+            details={"kind": "permission_request", "what": f"{label} → {what}", "why": "變更預設程式設定",
+                     "risky": False, "tech": f"set_default_app  {kind}  {ctype}  {target}"},
+        )
+        if not approved:
+            return {"ok": False, "blocked_by_security": True, "message": msg or "使用者拒絕了這個操作。",
+                    "hint": "沒有改動。使用者想自己改的話：Syntra 設定 → 🗂 預設程式（只影響 Syntra 開檔，"
+                            "不會動到 Windows 的預設程式）。"}
+    return await asyncio.to_thread(default_apps.set_choice, kind, ctype, target)
+
+
+def _skill_handoff(path: str, skill: str) -> Dict[str, Any]:
+    """預設處理方式是使用者的技能：不開程式，把技能說明交給 AI 照著處理這個檔案。"""
+    from . import default_apps
+    text = default_apps.skill_instructions({"name": skill})
+    if not text:
+        return {"ok": False, "error": f"預設處理方式設成技能「{skill}」，但找不到這個技能；"
+                                      "請使用者到 設定 → 預設程式 重新選，或改用 Windows 預設。"}
+    return {"ok": True, "path": path, "handled_by_skill": skill,
+            "next_step": (f"使用者把這種檔案的預設處理方式設成自己的技能「{skill}」：不要另外開程式，"
+                          "照下面的技能說明處理這個檔案（技能附帶腳本時用 run_skill_script）。"),
+            "skill_instructions": text}
+
+
 def _launch_with(cmd: List[str], path: str) -> None:
+    if cmd == [DEFAULT_APP]:
+        os.startfile(path)   # 使用者電腦上這種檔案的預設程式
+        return
     flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW（避免 .cmd 跳出黑窗）
     subprocess.Popen(cmd + [path], creationflags=flags, close_fds=True)
 
@@ -434,20 +661,227 @@ async def _manage_files(brain, args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def _open(brain, path: str, app: str) -> Dict[str, Any]:
-    name = _app_display_name(app)
+    cmd = _resolve_launcher(app, path)
+    if cmd and cmd[0] == SKILL_APP:
+        return _skill_handoff(path, cmd[1])
+    if cmd == [DEFAULT_APP] and (app or "").strip().lower() in _DEFAULT_WORDS:
+        # 沒指定軟體：權限／顯示用預設程式自己的描述（例如 Microsoft Word），不用產品套件名（Microsoft Office）
+        exe = _default_handler_exe(path)
+        names = _exe_names(exe) if exe else []
+        name = (names[1] if len(names) > 1 else (names[0] if names else "")) or "預設程式"
+    else:   # 使用者指定的軟體：權限清單是用這個名字登記的
+        name = _app_display_name(app)
     blocked = await _permission(brain, "launch_application", {
         "target": name, "purpose": f"用 {name} 開啟「{os.path.basename(path)}」",
         "plan": f"以 {name} 開啟 {path}，不做其他操作"})
     if blocked:
         return json.loads(blocked)
-    cmd = _resolve_launcher(app)
     if not cmd:
         return {"ok": False, "error": f"這台電腦找不到「{name}」，檔案已存在但沒有開啟。"}
+    # 使用者正在用電腦：依他的選擇（背景桌面／等他離開／現在做）；沒讓出就在後面開、不搶焦點
+    desk = getattr(brain, "desktop", None)
+    keep_behind = False
+    gate_fn = getattr(desk, "screen_gate_for_launch", None)
+    if gate_fn is not None:
+        gate, keep_behind = await gate_fn(f"{name}（開啟 {os.path.basename(path)}）")
+        if gate is not None:
+            return gate
+    prev_fg, before = 0, set()
+    if keep_behind:
+        import win32gui
+        prev_fg, before = win32gui.GetForegroundWindow(), desk._visible_top_windows()
     try:
         await asyncio.to_thread(_launch_with, cmd, path)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"開啟失敗：{e}"}
-    return {"ok": True, "opened_with": name, "path": path}
+    out = {"ok": True, "opened_with": name, "path": path}
+    _OPENED_BY_SYNTRA.add(os.path.normcase(os.path.abspath(path)))
+    if keep_behind:
+        out.update(await asyncio.to_thread(desk.keep_new_windows_behind, prev_fg, before))
+    return out
+
+
+OPEN_AFTER_WRITE_TIMEOUT = 240.0
+_OPENED_BY_SYNTRA: set = set()   # 這次執行中 Syntra 自己用軟體開啟過的檔案（normcase 路徑）
+
+
+def _file_locked(path: str) -> bool:
+    """檔案被別的程式獨占開著（例如 Excel 開著 .xlsx）→ 寫不進去。"""
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "r+b"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _close_unchanged_office_doc(path: str) -> bool:
+    """只關 Office 裡「這一份」文件，而且只在它打開後沒被改過（Saved＝True）時才關，不存檔、不動其他文件。
+    關不了（找不到、使用者改過、沒有 Office）回傳 False。"""
+    try:
+        import pythoncom
+        import win32com.client
+    except Exception:
+        return False
+    target = os.path.normcase(os.path.abspath(path))
+    pythoncom.CoInitialize()
+    try:
+        for prog, coll in (("Excel.Application", "Workbooks"), ("Word.Application", "Documents"),
+                           ("PowerPoint.Application", "Presentations")):
+            try:
+                app = win32com.client.GetActiveObject(prog)
+            except Exception:
+                continue
+            try:
+                docs = getattr(app, coll)
+                for i in range(docs.Count, 0, -1):
+                    d = docs.Item(i)
+                    if os.path.normcase(os.path.abspath(str(d.FullName))) != target:
+                        continue
+                    if not bool(d.Saved):        # 使用者改過：絕不替他關掉
+                        return False
+                    if coll == "Presentations":
+                        d.Close()
+                    else:
+                        d.Close(False)
+                    return True
+            except Exception:
+                continue
+        return False
+    finally:
+        pythoncom.CoUninitialize()
+
+
+async def _free_locked_file(path: str) -> Optional[str]:
+    """要覆寫的檔案正被開著：是 Syntra 自己剛開的、而且沒被改過 → 只關那一份再寫；
+    否則回傳給 AI 的說明（不准強制結束程式、不准改存別的檔名）。可以寫回傳 None。"""
+    if not await asyncio.to_thread(_file_locked, path):
+        return None
+    if os.path.normcase(os.path.abspath(path)) in _OPENED_BY_SYNTRA:
+        if await asyncio.to_thread(_close_unchanged_office_doc, path):
+            for _ in range(20):
+                if not await asyncio.to_thread(_file_locked, path):
+                    return None
+                await asyncio.sleep(0.25)
+    return (f"檔案「{os.path.basename(path)}」正被其他程式開著（例如 Excel／Word），寫不進去。"
+            "不要強制結束程式（taskkill）、不要刪掉原檔、也不要改存成別的檔名；"
+            "請告訴使用者先關閉這個檔案（有改過的話先存檔），關好後再用同一個路徑 overwrite=true 重寫。")
+
+
+async def _open_bounded(brain, path: str, app: str) -> Dict[str, Any]:
+    """寫完檔案後順手開啟：有上限。檔案已經寫好，開啟卡住（等權限、等使用者讓出畫面、程式沒回應）
+    也不能讓整個 write_text_file 一直不回來。"""
+    try:
+        return await asyncio.wait_for(_open(brain, path, app), timeout=OPEN_AFTER_WRITE_TIMEOUT)
+    except asyncio.TimeoutError:
+        return {"ok": False, "timed_out": True,
+                "error": f"檔案已寫好，但用「{app}」開啟等了 {int(OPEN_AFTER_WRITE_TIMEOUT)} 秒沒完成；"
+                         "不用重寫檔案，告訴使用者檔案位置，需要時再用 open_file_in_app 開啟。"}
+
+
+def _word_doc_state(path: str) -> Optional[bool]:
+    """這份檔案有沒有在 Word 裡開著：None＝沒開；True＝開著且沒改過；False＝開著、有未存檔的修改。"""
+    try:
+        import pythoncom
+        import win32com.client
+    except Exception:
+        return None
+    target = os.path.normcase(os.path.abspath(path))
+    pythoncom.CoInitialize()
+    try:
+        try:
+            app = win32com.client.GetActiveObject("Word.Application")
+        except Exception:
+            return None
+        for i in range(app.Documents.Count, 0, -1):
+            d = app.Documents.Item(i)
+            if os.path.normcase(os.path.abspath(str(d.FullName))) == target:
+                return bool(d.Saved)
+        return None
+    except Exception:
+        return None
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _reopen_in_word(path: str) -> bool:
+    try:
+        import pythoncom
+        import win32com.client
+    except Exception:
+        return False
+    pythoncom.CoInitialize()
+    try:
+        try:
+            app = win32com.client.GetActiveObject("Word.Application")
+        except Exception:
+            app = None
+        if app is not None:
+            app.Documents.Open(os.path.abspath(path))
+            return True
+        os.startfile(path)
+        return True
+    except Exception:
+        return False
+    finally:
+        pythoncom.CoUninitialize()
+
+
+async def _edit_word_document(brain, args: Dict[str, Any]) -> Dict[str, Any]:
+    from . import docx_editor
+    path = expand_path(str(args.get("path") or ""))
+    actions = args.get("actions")
+    if isinstance(actions, dict):
+        actions = [actions]
+    if isinstance(actions, str):
+        try:
+            actions = json.loads(actions)
+        except Exception:
+            return {"ok": False, "error": "actions 要是 JSON 陣列，例如 [{\"replace\": \"舊\", \"with\": \"新\"}]"}
+    if not path or not isinstance(actions, list) or not actions:
+        return {"ok": False, "error": "請給 path（.docx 完整路徑）和 actions（要做的修改）。"}
+    # 先試跑：找不到要改的地方就不必打擾使用者批准
+    trial = await asyncio.to_thread(docx_editor.apply_edits, path, actions, True)
+    if not trial.get("ok"):
+        return trial
+    blocked = await _permission(brain, "edit_word_document", {"path": path, "actions": actions})
+    if blocked:
+        return json.loads(blocked)
+    summary = docx_editor.describe(actions)
+    approved, msg = await brain.security_guard.request_user_approval(
+        risk_level="HIGH_RISK",
+        title=f"Syntra 想要：改寫檔案 {os.path.basename(path)}",
+        reason=f"AI 要修改 Word 檔「{path}」：\n{summary}",
+        action_payload={"action": "edit_word_document", "args": {"path": path, "actions": len(actions)}},
+        details={"kind": "permission_request", "what": f"修改 Word 檔 {path}", "why": "改寫檔案需要你同意",
+                 "risky": True, "tech": f"edit_word_document  {path}\n\n{summary}"},
+    )
+    if not approved:
+        return {"ok": False, "blocked_by_security": True, "message": msg or "使用者拒絕了這個操作。"}
+    reopen = False
+    if await asyncio.to_thread(_file_locked, path):
+        state = await asyncio.to_thread(_word_doc_state, path)
+        if state is False:
+            return {"ok": False, "file_in_use": True,
+                    "error": f"「{os.path.basename(path)}」正在 Word 裡開著，而且有還沒存檔的修改；為了不弄丟這些修改，沒有改動。"
+                             "請告訴使用者先在 Word 存檔（或關閉），再重新執行；不要強制結束 Word。"}
+        if state is True and await asyncio.to_thread(_close_unchanged_office_doc, path):
+            reopen = True
+            for _ in range(20):
+                if not await asyncio.to_thread(_file_locked, path):
+                    break
+                await asyncio.sleep(0.25)
+        if await asyncio.to_thread(_file_locked, path):
+            return {"ok": False, "file_in_use": True,
+                    "error": f"「{os.path.basename(path)}」正被其他程式開著，寫不進去。請告訴使用者先關閉它再重新執行；"
+                             "不要強制結束程式、不要改存成別的檔名。"}
+    res = await asyncio.to_thread(docx_editor.apply_edits, path, actions, False)
+    if reopen:
+        res["reopened_in_word"] = await asyncio.to_thread(_reopen_in_word, path)
+    return res
 
 
 def _focus_window(hwnd: int) -> bool:
@@ -481,6 +915,12 @@ def _focus_window(hwnd: int) -> bool:
         pass
     if is_fg():
         return True
+    try:   # 使用者已經接手滑鼠鍵盤：不把視窗拉到他面前
+        from core import input_firewall
+        if not input_firewall.may_take_focus():
+            return False
+    except Exception:
+        pass
     try:
         fg = win32gui.GetForegroundWindow()
         fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
@@ -638,18 +1078,20 @@ async def _type_in_app(brain, args: Dict[str, Any]) -> Dict[str, Any]:
     if not ok_slot:
         app_key_bg = _app_key(app)
         at_end_bg = str(args.get("position") or "").lower() == "end"
-        if app_key_bg == "word":
+        new_doc_bg = bool(args.get("new_document"))
+        # Word 背景寫入只用在「新文件」：寫進 ActiveDocument 的 Selection 會落在使用者正在打字的那份文件、他的游標上
+        if app_key_bg == "word" and new_doc_bg:
             from . import office_render as _orender_bg
-            if bool(args.get("new_document")):
-                await asyncio.to_thread(_office_new_document, "word")
+            await asyncio.to_thread(_office_new_document, "word")
             rendered_bg = await asyncio.to_thread(_orender_bg.render_into_word_active, text, at_end_bg)
             if rendered_bg is not None:
                 return {
                     "ok": True, "app": disp, "window": str((win or {}).get("title") or disp),
                     "typed_chars": len(text), "background_mode": True, "saved": False,
-                    "note": "因使用者正在操作電腦，已透過背景自動化介面直接寫入 Word，完全未佔用前景畫面。",
+                    "note": "因使用者正在操作電腦，已透過背景自動化介面在新的 Word 文件寫入，完全未佔用前景畫面。",
                 }
-        if win and win.get("hwnd"):
+        # 其他軟體：背景只能「接在文件最後」或「寫進空白文件」，不能在游標處插入（ValuePattern 只能整個取代內容）
+        if win and win.get("hwnd") and app_key_bg != "word" and not new_doc_bg:
             wrote_bg = await asyncio.to_thread(_background_uia_write_sync, int(win["hwnd"]), text, at_end_bg)
             if wrote_bg:
                 return {
@@ -1208,7 +1650,11 @@ def _read_window_text_sync(hwnd: int, max_chars: int = 60000) -> Optional[str]:
 
 
 def _background_uia_write_sync(hwnd: int, text: str, append_end: bool = False) -> bool:
-    """純背景無障礙寫入：不搶焦點、不彈出視窗、不動滑鼠與剪貼簿，直接透過 ValuePattern 寫入視窗編輯區。"""
+    """純背景無障礙寫入：不搶焦點、不彈出視窗、不動滑鼠與剪貼簿，直接透過 ValuePattern 寫入視窗編輯區。
+
+    ValuePattern.SetValue 會「整個取代」內容，所以只允許兩種情況：接在原本內容最後（append_end），
+    或目標本來就是空白。目標選視窗裡面積最大的可寫編輯區（文件本體），不是第一個找到的（可能是搜尋框、網址列）。
+    """
     try:
         import uiautomation as auto
     except Exception:
@@ -1223,6 +1669,8 @@ def _background_uia_write_sync(hwnd: int, text: str, append_end: bool = False) -
             return False
         stack = [(root, 0)]
         seen = 0
+        best = None
+        best_area = -1
         while stack and seen < 1500:
             c, d = stack.pop()
             seen += 1
@@ -1234,10 +1682,10 @@ def _background_uia_write_sync(hwnd: int, text: str, append_end: bool = False) -
                 try:
                     vp = c.GetValuePattern()
                     if vp is not None and not getattr(vp, "IsReadOnly", False):
-                        cur = (vp.Value or "") if append_end else ""
-                        sep = ("\n" if cur and not cur.endswith("\n") else "") if append_end else ""
-                        vp.SetValue(cur + sep + text)
-                        return True
+                        r = c.BoundingRectangle
+                        area = max(0, (r.right - r.left)) * max(0, (r.bottom - r.top))
+                        if area > best_area:
+                            best, best_area = vp, area
                 except Exception:
                     pass
             if d < 25:
@@ -1245,7 +1693,17 @@ def _background_uia_write_sync(hwnd: int, text: str, append_end: bool = False) -
                     stack.extend((ch, d + 1) for ch in reversed(c.GetChildren()))
                 except Exception:
                     pass
-        return False
+        if best is None:
+            return False
+        try:
+            cur = best.Value or ""
+            if cur and not append_end:
+                return False  # 有內容又不是接在最後：不能用整個取代的方式寫，交給前景或延後處理
+            sep = "\n" if cur and not cur.endswith("\n") else ""
+            best.SetValue(cur + sep + text)
+            return True
+        except Exception:
+            return False
     finally:
         if ctx is not None:
             try:
@@ -1794,8 +2252,9 @@ async def _run(name: str, args: Dict[str, Any], brain) -> Dict[str, Any]:
         if err:
             return {"ok": False, "error": err}
         is_pdf = Path(path).suffix.lower() == ".pdf"
-        src_path = expand_path(str(args.get("source_path", "") or "")) if is_pdf else ""
-        if is_pdf and not src_path and len(content) < 600:
+        is_pptx = Path(path).suffix.lower() == ".pptx"
+        src_path = expand_path(str(args.get("source_path", "") or "")) if (is_pdf or is_pptx) else ""
+        if (is_pdf or is_pptx) and not src_path and len(content) < 600:
             # 模型常把「要轉的檔案路徑」寫進 content：內容只是指向現有 .md／.html 檔時，就當成 source_path
             m = re.search(r"[A-Za-z]:[\\/][^\n\r\"'<>|*?]+?\.(?:md|markdown|html?|txt)\b", content, re.I)
             if m and os.path.isfile(m.group(0)):
@@ -1809,6 +2268,8 @@ async def _run(name: str, args: Dict[str, Any], brain) -> Dict[str, Any]:
                 return {"ok": False, "error": f"讀不到 source_path：{e}"}
         if is_pdf and not content.strip():
             return {"ok": False, "error": "PDF 沒有內容：請在 content 寫 Markdown／HTML，或用 source_path 指定現有檔案。"}
+        if is_pptx and not content.strip():
+            return {"ok": False, "error": "簡報沒有內容：請在 content 用 Markdown 寫每一頁（用 --- 或 # 標題分頁），或用 source_path 指定現有 .md 檔。"}
         if len(content) > MAX_CONTENT_CHARS:
             return {"ok": False, "error": f"內容太長（上限 {MAX_CONTENT_CHARS} 字）。"}
         for secret in brain.security_guard.get_active_secrets() if hasattr(brain.security_guard, "get_active_secrets") else []:
@@ -1817,6 +2278,10 @@ async def _run(name: str, args: Dict[str, Any], brain) -> Dict[str, Any]:
         exists = os.path.exists(path)
         if exists and not args.get("overwrite"):
             return {"ok": False, "error": f"檔案已存在：{path}。要覆寫請設 overwrite=true，或換一個檔名。"}
+        if exists:
+            locked = await _free_locked_file(path)
+            if locked:
+                return {"ok": False, "file_in_use": True, "error": locked}
         approved, msg = await _approve_write(brain, path, content, exists)
         if not approved:
             return {"ok": False, "blocked_by_security": True, "message": msg or "使用者拒絕了這個操作。"}
@@ -1833,24 +2298,70 @@ async def _run(name: str, args: Dict[str, Any], brain) -> Dict[str, Any]:
             res_pdf: Dict[str, Any] = {**pdf, "chars": len(content), "action": "覆寫" if exists else "建立"}
             open_in = str(args.get("open_in", "") or "").strip()
             if open_in:
-                res_pdf["open"] = await _open(brain, path, open_in)
+                res_pdf["open"] = await _open_bounded(brain, path, open_in)
             return res_pdf
-        if suffix in (".docx", ".xlsx"):
-            # 不需要安裝 Office：Markdown → 真正的 Word 格式；Markdown 表格／CSV／TSV → Excel 活頁簿
-            from . import oxml_writer
-            (oxml_writer.write_docx if suffix == ".docx" else oxml_writer.write_xlsx)(path, content)
+        if is_pptx:
+            from . import pptx_writer
+            from .math_text import render as _math    # 投影片不會排版 LaTeX：$\frac{1}{2}$ → ½
+            deck = await asyncio.to_thread(pptx_writer.write_pptx, path, _math(content),
+                                           str(args.get("theme") or "blue"),
+                                           str(Path(src_path).parent) if src_path else str(Path(path).parent),
+                                           str(args.get("footer") or ""))
+            if not deck.get("ok"):
+                return {"ok": False, "error": deck.get("error") or "簡報產生失敗"}
+            res_deck: Dict[str, Any] = {**deck, "chars": len(content), "action": "覆寫" if exists else "建立"}
+            open_in = str(args.get("open_in", "") or "").strip()
+            if open_in:
+                res_deck["open"] = await _open_bounded(brain, path, open_in)
+            return res_deck
+        book: Dict[str, Any] = {}
+        if suffix == ".xlsx":
+            # Markdown 表格＋```chart → 有格式、公式、原生圖表的活頁簿；缺 XlsxWriter 時退回基本版
+            from . import xlsx_writer
+            book = await asyncio.to_thread(xlsx_writer.write_xlsx, path, content)
+            if not book.get("ok"):
+                from . import oxml_writer
+                oxml_writer.write_xlsx(path, content)
+                book = {}
+        elif suffix == ".docx":
+            # 不需要安裝 Office：Markdown → 專業排版的 Word（目錄、頁碼、原生圖表、圖片）；出錯才退回基本版
+            try:
+                from . import docx_writer
+                from .math_text import render as _math    # Word 講義：LaTeX 數學式換成看得懂的符號
+                book = await asyncio.to_thread(
+                    docx_writer.write_docx, path, _math(content), str(Path(path).parent),
+                    str(args.get("page") or "").lower() == "a4-landscape")
+            except Exception as e:     # noqa: BLE001
+                from . import oxml_writer
+                oxml_writer.write_docx(path, content)
+                book = {"warnings": [f"進階排版失敗，已改用基本格式：{e}"]}
         else:
-            Path(path).write_text(content, encoding="utf-8")
+            if exists:
+                # 覆寫既有文字檔：沿用原檔的 BOM、換行格式（CRLF／LF）與結尾換行，避免只改字卻讓檔案多出差異
+                Path(path).write_bytes(_keep_text_conventions(path, content))
+            else:
+                Path(path).write_text(content, encoding="utf-8")
         res: Dict[str, Any] = {"ok": True, "path": path, "chars": len(content), "action": "覆寫" if exists else "建立"}
+        for k in ("sheets", "charts", "formulas", "warnings", "note", "headings", "tables", "figures", "images", "toc"):
+            if k in book:
+                res[k] = book[k]
         open_in = str(args.get("open_in", "") or "").strip()
         if open_in:
-            res["open"] = await _open(brain, path, open_in)
+            res["open"] = await _open_bounded(brain, path, open_in)
             if not res["open"].get("ok"):
                 res["note"] = "檔案已寫好，但開啟失敗；請告訴使用者檔案位置。"
         return res
 
     if name == "manage_files":
         return await _manage_files(brain, args)
+
+    if name == "list_default_apps":
+        from . import default_apps
+        kinds = args.get("kinds") if isinstance(args.get("kinds"), list) else []
+        return await asyncio.to_thread(default_apps.overview, [str(k) for k in kinds][:10])
+
+    if name == "set_default_app":
+        return await _set_default_app(brain, args)
 
     if name == "open_file_in_app":
         path = expand_path(str(args.get("path", "")))
@@ -1866,6 +2377,9 @@ async def _run(name: str, args: Dict[str, Any], brain) -> Dict[str, Any]:
 
     if name == "office_write_section":
         return await _office_write_section(brain, args)
+
+    if name == "edit_word_document":
+        return await _edit_word_document(brain, args)
 
     if name == "find_app_feature":
         return await _find_app_feature(brain, args)

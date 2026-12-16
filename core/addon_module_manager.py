@@ -564,10 +564,12 @@ class AddonModuleManager:
                 run_daily_tool,
             )
 
+            lt_mod._ACTIVE_ADDON_MGR = self
             if not hasattr(lt_mod, "_ORIG_TOOL_SPECS"):
                 lt_mod._ORIG_TOOL_SPECS = list(lt_mod.TOOL_SPECS)
                 lt_mod._ORIG_READ_ONLY = set(lt_mod.READ_ONLY)
                 lt_mod._ORIG_RUN_TOOL = lt_mod.run_tool
+                lt_mod._REGISTERED_ADDON_ECC_TOOLS = set()
 
                 async def _dispatched_run_tool(name: str, args: Dict[str, Any], brain=None):
                     if name == "read_local_file":
@@ -580,17 +582,20 @@ class AddonModuleManager:
                             )
                     if name in DAILY_TOOL_NAMES:
                         return run_daily_tool(name, args, brain=brain), None
-                    if name in self.get_enabled_tool_names():
-                        out = self.run_addon_tool(name, args, brain=brain)
+                    active_mgr = getattr(lt_mod, "_ACTIVE_ADDON_MGR", self)
+                    if name in active_mgr.get_enabled_tool_names():
+                        out = active_mgr.run_addon_tool(name, args, brain=brain)
                         return (out or "（無輸出）"), None
                     return await lt_mod._ORIG_RUN_TOOL(name, args, brain=brain)
 
                 lt_mod.run_tool = _dispatched_run_tool
 
+            enabled_addon_specs = self.get_enabled_tool_specs()
+            enabled_addon_names = {s["name"] for s in enabled_addon_specs if s.get("name")}
             combined_specs = (
                 list(lt_mod._ORIG_TOOL_SPECS)
                 + list(DAILY_TOOL_SPECS)
-                + self.get_enabled_tool_specs()
+                + enabled_addon_specs
             )
             lt_mod.TOOL_SPECS[:] = combined_specs
             lt_mod.TOOL_NAMES.clear()
@@ -600,11 +605,16 @@ class AddonModuleManager:
             lt_mod.READ_ONLY.update(DAILY_READ_ONLY)
             lt_mod.READ_ONLY.update(self.get_enabled_read_only_names())
 
-            # 同步註冊至 ToolCallECC.TOOL_SCHEMAS 與 tool_labels.TOOL_ACTIONS，確保文字協議模型與步驟顯示完全閉合
+            # 同步註冊至 ToolCallECC.TOOL_SCHEMAS 與 tool_labels.TOOL_ACTIONS，確保熱掛載與熱卸載皆完全閉合
             try:
                 from core.tool_ecc import ToolCallECC
                 from core.tool_labels import TOOL_ACTIONS
                 from core.long_term_memory import TOOL_SPECS as MEM_SPECS
+
+                prev_addon_ecc = getattr(lt_mod, "_REGISTERED_ADDON_ECC_TOOLS", set())
+                for stale_name in list(prev_addon_ecc - enabled_addon_names):
+                    ToolCallECC.TOOL_SCHEMAS.pop(stale_name, None)
+                lt_mod._REGISTERED_ADDON_ECC_TOOLS = set(enabled_addon_names)
 
                 json_type_map = {"string": str, "integer": int, "number": float, "boolean": bool}
                 for spec in combined_specs + list(MEM_SPECS):

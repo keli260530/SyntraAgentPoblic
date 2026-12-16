@@ -37,7 +37,7 @@ def log(msg: str):
     print(msg, file=sys.stderr, flush=True)
 
 
-# ───────────────────────── 建立核心元件（與桌面版／server.py 相同） ─────────────────────────
+# ───────────────────────── 建立核心元件（與桌面版相同） ─────────────────────────
 class Runtime:
     def __init__(self, model_id=None, on_event=None, discord=True):
         log("⏳ 正在啟動 Syntra 核心（無介面模式）…")
@@ -169,6 +169,24 @@ def print_event(kind, data):
 
 # ───────────────────────── run：單次任務 ─────────────────────────
 def cmd_run(a):
+    session = None
+    if getattr(a, "test", False):
+        # 測試模式：先記下原本開著的視窗／分頁，使用者在用電腦就先等；結束後只關測試期間新開的
+        from core.test_session_guard import DesktopSession
+        session = DesktopSession("無介面測試", log=log).start()
+        if getattr(a, "use_now", False):
+            log("▶ 使用者同意現在直接用電腦：不等使用者離開、使用者操作時也不停（只限這次）")
+        else:
+            session.wait_for_user_idle(a.idle)
+    try:
+        return _run_once(a, session)
+    finally:
+        if session is not None:
+            session.restore()
+            session.stop()
+
+
+def _run_once(a, session=None):
     rt = Runtime(model_id=a.model, on_event=print_event, discord=False)
     text = " ".join(a.text)
     if text == "-":
@@ -178,7 +196,34 @@ def cmd_run(a):
         log(f"❌ {res.get('error')}")
         return 1
     agent = rt.host._by_no(1)
-    prompter = ApprovalPrompter(rt.host, interactive=sys.stdin.isatty() and not a.deny_all)
+    interrupted = threading.Event()
+    if getattr(a, "use_now", False):   # 使用者這次同意直接用畫面：需要畫面時不問、不等（只在這個程序裡）
+        try:
+            from core.screen_yield import screen_yield as _sy
+            _sy._session = ("now", time.monotonic() + 86400)   # 整個執行期間都有效
+        except Exception:
+            pass
+    if session is not None and not getattr(a, "use_now", False):   # 測試中使用者親手操作電腦 → 立刻停下，讓給使用者
+        t0 = time.monotonic()
+
+        def watch():
+            while not agent.future.done():
+                if session.user_touched_since(t0):
+                    interrupted.set()
+                    log("✋ 偵測到您正在操作電腦，已停止這次測試")
+                    rt.host.stop_agent(1)
+                    return
+                time.sleep(0.5)
+        threading.Thread(target=watch, daemon=True).start()
+    interactive = sys.stdin.isatty() and not a.deny_all
+    if not interactive:
+        # --deny-all／非互動執行：「一律拒絕」要真的擋得住，不能因為介面存的是 Turbo（不問就做）而全部放行
+        try:
+            if str(rt.security_guard.execution_mode).lower() == "turbo":
+                rt.security_guard.set_execution_mode("default")
+        except Exception:  # noqa: BLE001
+            pass
+    prompter = ApprovalPrompter(rt.host, interactive=interactive)
     if not wait_with_approvals(agent.future, prompter, timeout=a.timeout):
         rt.host.stop_agent(1)
         log(f"⏰ 超過 {a.timeout} 秒，已停止")
@@ -186,6 +231,8 @@ def cmd_run(a):
         return 2
     print(agent.messages[-1]["text"])
     rt.shutdown()
+    if interrupted.is_set():
+        return 3
     return 0 if agent.status == "DONE" else 1
 
 
@@ -361,6 +408,11 @@ def main():
     s.add_argument("text", nargs="+", help="任務內容；- 代表從標準輸入讀")
     s.add_argument("--timeout", type=int, default=900, help="最多執行幾秒（預設 900）")
     s.add_argument("--deny-all", action="store_true", help="所有需要批准的操作一律拒絕")
+    s.add_argument("--test", action="store_true",
+                   help="測試模式：記下原本開著的視窗／分頁、結束只關新開的；使用者在用電腦就等／停")
+    s.add_argument("--idle", type=float, default=30.0, help="測試模式開始前要等使用者離開幾秒（預設 30）")
+    s.add_argument("--use-now", action="store_true",
+                   help="使用者明確同意這次現在就用電腦：不等使用者離開、使用者操作時也不停（只限這次執行）")
     s.set_defaults(fn=cmd_run)
 
     a = p.parse_args()

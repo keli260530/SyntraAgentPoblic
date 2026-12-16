@@ -13,33 +13,17 @@ import win32gui
 from core.sandbox_executor import SandboxExecutor
 from core.permissions import feature_enabled
 
+_UNLOADED = object()
+CDREngine: Any = _UNLOADED
+
+
 def _opt_import(mod_path: str, *names: str):
+    """動態載入 DLC 資安模組；僅於 DLC 啟用時才呼叫，避免主程式冷啟動載入未啟用的哨兵模組。"""
     try:
         mod = __import__(mod_path, fromlist=list(names))
         return tuple(getattr(mod, n, None) for n in names)
     except Exception:
         return tuple(None for _ in names)
-
-(CDREngine,) = _opt_import("core.cdr_engine", "CDREngine")
-
-(AntivirusScanner,) = _opt_import("core.antivirus_scanner", "AntivirusScanner")
-(ActiveNetworkGuard,) = _opt_import("core.active_network_guard", "ActiveNetworkGuard")
-(HyperAntivirusSentinel,) = _opt_import("core.hyper_antivirus_sentinel", "HyperAntivirusSentinel")
-(FileIntegrityGuard,) = _opt_import("core.file_integrity_guard", "FileIntegrityGuard")
-(KernelDriverBridge,) = _opt_import("core.kernel_driver_bridge", "KernelDriverBridge")
-(SelfDefenseImmortal,) = _opt_import("core.self_defense_immortal", "SelfDefenseImmortal")
-(MassMalwareStormShield,) = _opt_import("core.mass_malware_storm_shield", "MassMalwareStormShield")
-(AntiTakeoverGuard,) = _opt_import("core.anti_takeover_guard", "AntiTakeoverGuard")
-(MemoryInjectionSentinel,) = _opt_import("core.memory_injection_sentinel", "MemoryInjectionSentinel")
-predictive_immune, PredictiveImmuneEngine = _opt_import("core.predictive_immune_engine", "predictive_immune", "PredictiveImmuneEngine")
-threat_hunter, ThreatHunterTracer = _opt_import("core.threat_hunter_tracer", "threat_hunter", "ThreatHunterTracer")
-doomsday_citadel, DoomsdayDataCitadel = _opt_import("core.doomsday_data_citadel", "doomsday_citadel", "DoomsdayDataCitadel")
-self_healing, SelfHealingRegenerator = _opt_import("core.self_healing_regenerator", "self_healing", "SelfHealingRegenerator")
-counter_strike, CounterStrikeOffensive = _opt_import("core.counter_strike_offensive", "counter_strike", "CounterStrikeOffensive")
-os_cpr, OSResuscitationCPR = _opt_import("core.os_resuscitation_cpr", "os_cpr", "OSResuscitationCPR")
-byovd_sentinel, BYOVDAndKernelSentinel = _opt_import("core.byovd_and_kernel_sentinel", "byovd_sentinel", "BYOVDAndKernelSentinel")
-totp_guard, TOTPAuthenticatorGuard = _opt_import("core.totp_authenticator_guard", "totp_guard", "TOTPAuthenticatorGuard")
-(AdaptiveSymbioticGuardian,) = _opt_import("core.adaptive_symbiotic_guardian", "AdaptiveSymbioticGuardian")
 
 
 class _NullSecurityAddon:
@@ -71,6 +55,35 @@ class _NullSecurityAddon:
 
     def audit_startup_and_persistence(self):
         return {"ok": False, "requires_dlc": True, "entries": []}
+
+
+# 機密檔案（AI 不能讀、不能傳到手機）：檔名、副檔名、所在資料夾三種判斷，全部用小寫比對。
+_SENSITIVE_NAMES = {
+    "api_providers.json", "providers.json", "settings.json", "token.txt", "token.json", "google_token.json",
+    ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".git-credentials", ".npmrc", ".pypirc", ".netrc", "_netrc",
+    "credentials.json", "secrets.json", "credentials.svault", "mcp_servers.json", ".citadel_vault",
+    # 瀏覽器存的密碼、Cookie 與解密金鑰（Chrome／Edge／Firefox）、加密貨幣錢包
+    "login data", "login data for account", "cookies", "web data", "local state", "logins.json", "key4.db", "key3.db",
+    "cookies.sqlite", "wallet.dat",
+}
+_SENSITIVE_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".svault", ".ppk", ".kdbx", ".kdb", ".dpapi", ".vault",
+                       ".keystore", ".jks")
+# 整個資料夾都是金鑰：SSH、GPG、雲端 CLI 憑證、Syntra 自己的更新簽章金鑰
+_SENSITIVE_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".publisher_keys"}
+
+
+def sensitive_path_reason(name_low: str, parts_low) -> str:
+    """回傳這個路徑為什麼是機密（空字串＝不是）。name_low／parts_low 都要先轉小寫。"""
+    parts_low = list(parts_low or [])
+    # .svault＝「個人資訊」保險箱：DPAPI 只綁使用者身分，同一使用者底下的程式都解得開，所以檔案本身不能讓 AI 讀
+    if name_low in _SENSITIVE_NAMES or name_low.endswith(_SENSITIVE_SUFFIXES):
+        return f"受保護的機密憑證檔案（{name_low}）"
+    hit = next((d for d in parts_low[:-1] if d in _SENSITIVE_DIRS), "")
+    if hit:
+        return f"受保護的金鑰資料夾（{hit}）"
+    if len(parts_low) >= 2 and "data" in parts_low and "remote" in parts_low:
+        return "受保護的遠端遙控憑證目錄（data/remote）"
+    return ""
 
 
 class SecurityGuard:
@@ -162,7 +175,7 @@ class SecurityGuard:
         self.sandbox_executor = SandboxExecutor()
         self.disabled_features: List[str] = []
         self.guardian_dlc_enabled: bool = False
-        self.totp_guard = totp_guard or _NullSecurityAddon()
+        self.totp_guard = _NullSecurityAddon()
         self._init_dlc_engines()
 
     def shutdown_dlc_sentinels(self) -> None:
@@ -227,51 +240,121 @@ class SecurityGuard:
                 self.disabled_features.append(f"{parent}.{child}")
             return enabled
 
-        self.cdr_engine = CDREngine() if (self.guardian_dlc_enabled and CDREngine is not None and _on("antivirus", "cdr")) else _null
-        self.antivirus_scanner = AntivirusScanner() if (self.guardian_dlc_enabled and AntivirusScanner is not None) else _null
-        if self.guardian_dlc_enabled and AntivirusScanner is not None and _on("antivirus", "ransomware_canary"):
+        # 未啟用資安 DLC 時直接降級為 _NullSecurityAddon，完全不載入任何 DLC 哨兵模組（零啟動負擔）
+        if not self.guardian_dlc_enabled:
+            self.totp_guard = _null
+            self.cdr_engine = _null
+            self.antivirus_scanner = _null
+            self.network_guard = _null
+            self.hyper_sentinel = _null
+            self.integrity_guard = _null
+            self.kernel_bridge = _null
+            self.self_defense = None
+            self.storm_shield = _null
+            self.anti_takeover = _null
+            self.memory_sentinel = _null
+            self.predictive_immune = _null
+            self.threat_hunter = _null
+            self.citadel = _null
+            self.self_healing = _null
+            self.counter_strike = _null
+            self.os_cpr = _null
+            self.byovd_sentinel = _null
+            self.symbiotic_guardian = _null
+            # 紀錄所有子功能為未啟用（保持既有行為一致）
+            for _p, _c in (
+                ("antivirus", "cdr"),
+                ("antivirus", "ransomware_canary"),
+                ("antivirus", "realtime_sentinel"),
+                ("antivirus", "storm_shield"),
+                ("self_protection", "anti_takeover"),
+                ("antivirus", "memory_injection"),
+                ("self_protection", "symbiotic_mesh"),
+            ):
+                self.disabled_features.append(f"{_p}.{_c}")
+            return
+
+        # 僅在 DLC 確認解鎖且啟用後，動態載入各資安引擎模組
+        (totp_guard_inst,) = _opt_import("core.totp_authenticator_guard", "totp_guard")
+        self.totp_guard = totp_guard_inst or _null
+
+        if _on("antivirus", "cdr"):
+            if CDREngine is _UNLOADED:
+                (_cdr_cls,) = _opt_import("core.cdr_engine", "CDREngine")
+            else:
+                _cdr_cls = CDREngine
+            self.cdr_engine = _cdr_cls() if _cdr_cls is not None else _null
+        else:
+            self.cdr_engine = _null
+
+        (AntivirusScanner,) = _opt_import("core.antivirus_scanner", "AntivirusScanner")
+        self.antivirus_scanner = AntivirusScanner() if AntivirusScanner is not None else _null
+        if AntivirusScanner is not None and _on("antivirus", "ransomware_canary"):
             self.antivirus_scanner.setup_ransomware_canaries()
 
-        self.network_guard = ActiveNetworkGuard(self.settings_manager, self) if (self.guardian_dlc_enabled and ActiveNetworkGuard is not None) else _null
-        self.hyper_sentinel = HyperAntivirusSentinel(self.settings_manager, self) if (self.guardian_dlc_enabled and HyperAntivirusSentinel is not None) else _null
-        if self.guardian_dlc_enabled and HyperAntivirusSentinel is not None and _on("antivirus", "realtime_sentinel"):
+        (ActiveNetworkGuard,) = _opt_import("core.active_network_guard", "ActiveNetworkGuard")
+        self.network_guard = ActiveNetworkGuard(self.settings_manager, self) if ActiveNetworkGuard is not None else _null
+
+        (HyperAntivirusSentinel,) = _opt_import("core.hyper_antivirus_sentinel", "HyperAntivirusSentinel")
+        self.hyper_sentinel = HyperAntivirusSentinel(self.settings_manager, self) if HyperAntivirusSentinel is not None else _null
+        if HyperAntivirusSentinel is not None and _on("antivirus", "realtime_sentinel"):
             self.hyper_sentinel.start_sentinel()
 
-        self.integrity_guard = FileIntegrityGuard(self.settings_manager, self) if (self.guardian_dlc_enabled and FileIntegrityGuard is not None) else _null
-        self.kernel_bridge = KernelDriverBridge(self.settings_manager) if (self.guardian_dlc_enabled and KernelDriverBridge is not None) else _null
-        self.self_defense = SelfDefenseImmortal(settings_manager=self.settings_manager) if (self.guardian_dlc_enabled and SelfDefenseImmortal is not None) else None
+        (FileIntegrityGuard,) = _opt_import("core.file_integrity_guard", "FileIntegrityGuard")
+        self.integrity_guard = FileIntegrityGuard(self.settings_manager, self) if FileIntegrityGuard is not None else _null
 
-        self.storm_shield = MassMalwareStormShield(settings_manager=self.settings_manager, security_guard=self) if (self.guardian_dlc_enabled and MassMalwareStormShield is not None) else _null
-        if self.guardian_dlc_enabled and MassMalwareStormShield is not None and _on("antivirus", "storm_shield"):
+        (KernelDriverBridge,) = _opt_import("core.kernel_driver_bridge", "KernelDriverBridge")
+        self.kernel_bridge = KernelDriverBridge(self.settings_manager) if KernelDriverBridge is not None else _null
+
+        (SelfDefenseImmortal,) = _opt_import("core.self_defense_immortal", "SelfDefenseImmortal")
+        self.self_defense = SelfDefenseImmortal(settings_manager=self.settings_manager) if SelfDefenseImmortal is not None else None
+
+        (MassMalwareStormShield,) = _opt_import("core.mass_malware_storm_shield", "MassMalwareStormShield")
+        self.storm_shield = MassMalwareStormShield(settings_manager=self.settings_manager, security_guard=self) if MassMalwareStormShield is not None else _null
+        if MassMalwareStormShield is not None and _on("antivirus", "storm_shield"):
             self.storm_shield.start_storm_sentinel()
 
-        self.anti_takeover = AntiTakeoverGuard(settings_manager=self.settings_manager, security_guard=self) if (self.guardian_dlc_enabled and AntiTakeoverGuard is not None) else _null
-        if self.guardian_dlc_enabled and AntiTakeoverGuard is not None and _on("self_protection", "anti_takeover"):
+        (AntiTakeoverGuard,) = _opt_import("core.anti_takeover_guard", "AntiTakeoverGuard")
+        self.anti_takeover = AntiTakeoverGuard(settings_manager=self.settings_manager, security_guard=self) if AntiTakeoverGuard is not None else _null
+        if AntiTakeoverGuard is not None and _on("self_protection", "anti_takeover"):
             self.anti_takeover.start_takeover_sentinel()
 
-        self.memory_sentinel = MemoryInjectionSentinel(settings_manager=self.settings_manager, security_guard=self) if (self.guardian_dlc_enabled and MemoryInjectionSentinel is not None) else _null
-        if self.guardian_dlc_enabled and MemoryInjectionSentinel is not None and _on("antivirus", "memory_injection"):
+        (MemoryInjectionSentinel,) = _opt_import("core.memory_injection_sentinel", "MemoryInjectionSentinel")
+        self.memory_sentinel = MemoryInjectionSentinel(settings_manager=self.settings_manager, security_guard=self) if MemoryInjectionSentinel is not None else _null
+        if MemoryInjectionSentinel is not None and _on("antivirus", "memory_injection"):
             self.memory_sentinel.start_sentinel()
 
         symbiotic_sub_on = _on("self_protection", "symbiotic_mesh")
-        self.predictive_immune = (predictive_immune or _null) if self.guardian_dlc_enabled else _null
-        self.threat_hunter = (threat_hunter or _null) if self.guardian_dlc_enabled else _null
-        self.citadel = (doomsday_citadel or _null) if (self.guardian_dlc_enabled and symbiotic_sub_on) else _null
-        self.self_healing = (self_healing or _null) if (self.guardian_dlc_enabled and symbiotic_sub_on) else _null
-        if self.guardian_dlc_enabled and symbiotic_sub_on and self_healing is not None and hasattr(self_healing, "start_healing_sentinel"):
-            self_healing.start_healing_sentinel()
-        elif self_healing is not None and hasattr(self_healing, "stop_healing_sentinel"):
-            self_healing.stop_healing_sentinel()
-        self.counter_strike = (counter_strike or _null) if self.guardian_dlc_enabled else _null
-        self.os_cpr = (os_cpr or _null) if self.guardian_dlc_enabled else _null
-        self.byovd_sentinel = (byovd_sentinel or _null) if self.guardian_dlc_enabled else _null
-        self.symbiotic_guardian = (
-            AdaptiveSymbioticGuardian(self_defense=self.self_defense)
-            if (self.guardian_dlc_enabled and symbiotic_sub_on and AdaptiveSymbioticGuardian is not None)
-            else _null
-        )
-        if self.guardian_dlc_enabled and symbiotic_sub_on and AdaptiveSymbioticGuardian is not None and self.can_enable_symbiotic_protection():
-            self.symbiotic_guardian.start_symbiotic_mesh()
+        (predictive_immune_inst,) = _opt_import("core.predictive_immune_engine", "predictive_immune")
+        self.predictive_immune = predictive_immune_inst or _null
+        (threat_hunter_inst,) = _opt_import("core.threat_hunter_tracer", "threat_hunter")
+        self.threat_hunter = threat_hunter_inst or _null
+        if symbiotic_sub_on:
+            (doomsday_citadel_inst,) = _opt_import("core.doomsday_data_citadel", "doomsday_citadel")
+            (self_healing_inst,) = _opt_import("core.self_healing_regenerator", "self_healing")
+            (AdaptiveSymbioticGuardian,) = _opt_import("core.adaptive_symbiotic_guardian", "AdaptiveSymbioticGuardian")
+            self.citadel = doomsday_citadel_inst or _null
+            self.self_healing = self_healing_inst or _null
+            if self_healing_inst is not None and hasattr(self_healing_inst, "start_healing_sentinel"):
+                self_healing_inst.start_healing_sentinel()
+            self.symbiotic_guardian = (
+                AdaptiveSymbioticGuardian(self_defense=self.self_defense)
+                if AdaptiveSymbioticGuardian is not None
+                else _null
+            )
+            if AdaptiveSymbioticGuardian is not None and self.can_enable_symbiotic_protection():
+                self.symbiotic_guardian.start_symbiotic_mesh()
+        else:
+            self.citadel = _null
+            self.self_healing = _null
+            self.symbiotic_guardian = _null
+
+        (counter_strike_inst,) = _opt_import("core.counter_strike_offensive", "counter_strike")
+        self.counter_strike = counter_strike_inst or _null
+        (os_cpr_inst,) = _opt_import("core.os_resuscitation_cpr", "os_cpr")
+        self.os_cpr = os_cpr_inst or _null
+        (byovd_sentinel_inst,) = _opt_import("core.byovd_and_kernel_sentinel", "byovd_sentinel")
+        self.byovd_sentinel = byovd_sentinel_inst or _null
 
     def reload_dlc_state(self) -> None:
         """在執行期切換 DLC 授權／啟用／子功能開關後，即時重載所有防護引擎（免重啟主程式）。"""
@@ -331,7 +414,7 @@ class SecurityGuard:
         if not callable(fn) or not bool(fn()):
             return {"ok": False, "reason": "totp_not_bound", "message": "身分驗證器 (TOTP) 尚未完成綁定驗證測試，禁止啟動不可關閉防護。"}
 
-        if AdaptiveSymbioticGuardian is None or not hasattr(self.symbiotic_guardian, "start_symbiotic_mesh"):
+        if isinstance(self.symbiotic_guardian, _NullSecurityAddon) or not hasattr(self.symbiotic_guardian, "start_symbiotic_mesh"):
             return {"ok": False, "reason": "module_unavailable", "message": "共生防護模組未載入。"}
 
         self.symbiotic_guardian.start_symbiotic_mesh()
@@ -560,16 +643,8 @@ class SecurityGuard:
             name_low = str(path).lower()
             parts_low = []
 
-        sensitive_names = {
-            "api_providers.json", "providers.json", "settings.json", "token.txt",
-            ".env", "id_rsa", "id_ed25519", ".git-credentials", ".npmrc", ".pypirc",
-            "credentials.json", "secrets.json",
-        }
-        if name_low in sensitive_names or name_low.endswith((".pem", ".key", ".pfx", ".p12")):
-            return True, f"受保護的機密憑證檔案（{name_low}）"
-        if len(parts_low) >= 2 and "data" in parts_low and "remote" in parts_low:
-            return True, "受保護的遠端遙控憑證目錄（data/remote）"
-        return False, ""
+        why = sensitive_path_reason(name_low, parts_low)
+        return (True, why) if why else (False, "")
 
     def is_credential_leak_attempt(self, text: str) -> Tuple[bool, str]:
         """檢測輸入文字或指令是否企圖探測、提取、讀取或輸出金鑰與憑證檔案"""
@@ -579,7 +654,7 @@ class SecurityGuard:
 
         sensitive_files = [
             "api_providers.json", "providers.json", "settings.json", "token.txt",
-            ".env", "id_rsa", "id_ed25519", ".git-credentials", ".npmrc", ".pypirc",
+            ".env", "id_rsa", "id_ed25519", ".git-credentials", ".npmrc", ".pypirc", "credentials.svault",
         ]
         for sf in sensitive_files:
             # 只比對「檔名本身」：前面是開頭、空白、路徑分隔、引號等。
@@ -650,6 +725,30 @@ class SecurityGuard:
 
         return masked_img, redacted_titles
 
+    # 與 core/anti_takeover_guard.py 相同的特徵；內建一份，沒裝資安 DLC 時檢查照樣有效
+    _BUILTIN_TAKEOVER_PATTERNS = [
+        (r"\bnet\s+user\s+.*\/add", "【帳號接管】嘗試在本地建立後門使用者帳戶！"),
+        (r"\bnet\s+localgroup\s+administrators\s+.*\/add", "【管理員提權】嘗試將未授權帳戶提升至本機管理員群組！"),
+        (r"\bmanage-bde(\.exe)?\b", "【全盤加密劫持】嘗試調用 Windows BitLocker 對全磁碟發動就地勒索加密！"),
+        (r"\bbcdedit(\.exe)?\b.*safeboot", "【安全模式降級】嘗試修改開機設定強制進入安全模式以旁路防護驅動！"),
+        (r"\bvssadmin(\.exe)?\b.*delete\s+shadows", "【抹除還原點】嘗試清空 Windows 磁碟陰影副本以阻止災後自癒還原！"),
+        (r"\bwmic\s+useraccount\b.*create", "【WMIC 提權接管】嘗試透過 WMIC 接口注入隱藏管理員！"),
+    ]
+
+    def _takeover_command_check(self, text: str) -> Tuple[bool, str]:
+        guard = getattr(self, "anti_takeover", None)
+        if guard is not None and not isinstance(guard, _NullSecurityAddon):
+            try:
+                res = guard.evaluate_command_for_takeover(text)
+                if isinstance(res, (tuple, list)) and len(res) >= 2 and res[0]:
+                    return True, str(res[1])
+            except Exception:
+                pass
+        for pat, desc in self._BUILTIN_TAKEOVER_PATTERNS:
+            if re.search(pat, text or "", re.IGNORECASE):
+                return True, desc
+        return False, ""
+
     def classify_action(self, action_type: str, target_desc: str, detail: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
         """
         判斷一個操作屬於：
@@ -666,15 +765,10 @@ class SecurityGuard:
             return ("CREDENTIAL_THEFT_BLOCKED", f"⚠️ 偵測到金鑰/憑證洩漏風險：{leak_reason}")
 
         # 0.5 檢查是否為電腦控制權搶奪、BitLocker 全盤加密或安全模式降級破壞
-        if hasattr(self, "anti_takeover") and not isinstance(self.anti_takeover, _NullSecurityAddon):
-            try:
-                tk_res = self.anti_takeover.evaluate_command_for_takeover(combined_text)
-                if isinstance(tk_res, (tuple, list)) and len(tk_res) >= 2:
-                    is_takeover, takeover_desc = tk_res[0], tk_res[1]
-                    if is_takeover:
-                        return ("TRANSACTION", f"🚨 偵測到重大破壞性或電腦控制權接管指令（{takeover_desc}），強制 PIN 碼驗證才能考慮放行！")
-            except Exception:
-                pass
+        # 這是「執行前」的指令檢查，不是付費 DLC 的背景哨兵：沒裝／沒啟用資安 DLC 時也一定要檢查
+        is_takeover, takeover_desc = self._takeover_command_check(combined_text)
+        if is_takeover:
+            return ("TRANSACTION", f"🚨 偵測到重大破壞性或電腦控制權接管指令（{takeover_desc}），強制 PIN 碼驗證才能考慮放行！")
 
         # 1. 檢查是否涉及任何交易/下單/付款
         for pat in self.TRANSACTION_PATTERNS:

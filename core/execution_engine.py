@@ -417,9 +417,12 @@ class ActionPostVerifier:
                     snap.focused_type = (win32gui.GetClassName(fh) or "")[:40]
                     snap.focused_name = (win32gui.GetWindowText(fh) or "")[:60]
                     WM_GETTEXTLENGTH = 0x000E
-                    tlen = int(ctypes.windll.user32.SendMessageTimeoutW(
-                        fh, WM_GETTEXTLENGTH, 0, 0, 0x0002, 35, ctypes.byref(ctypes.c_size_t())
-                    ) and ctypes.windll.user32.SendMessageW(fh, WM_GETTEXTLENGTH, 0, 0) or 0)
+                    # 只用有逾時的 SendMessageTimeoutW，結果從輸出參數拿；不再補一次沒有逾時的 SendMessageW
+                    # （目標視窗卡住時那一次會讓整個程式跟著卡死）
+                    _res = ctypes.c_size_t(0)
+                    _ok = ctypes.windll.user32.SendMessageTimeoutW(
+                        fh, WM_GETTEXTLENGTH, 0, 0, 0x0002, 35, ctypes.byref(_res))
+                    tlen = int(_res.value) if _ok else 0
                     snap.focused_value_hash = f"hwnd:{fh}:len:{tlen}"
             except Exception:
                 pass

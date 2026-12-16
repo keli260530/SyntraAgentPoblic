@@ -10,6 +10,7 @@ API 端點自學（不寫死服務商清單）
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import re
@@ -225,7 +226,24 @@ async def _search(client: httpx.AsyncClient, query: str) -> List[Dict[str, str]]
     return []
 
 
+async def _egress_hook(request: httpx.Request) -> None:
+    """每一個請求（含轉址的每一跳）都過對外連線閘道：搜尋結果或轉址可能指向內網、雲端中繼資料位址。"""
+    from . import egress_gateway
+    d = await asyncio.to_thread(egress_gateway.check_url, str(request.url),
+                                method=request.method, tool="endpoint_discovery")
+    if not d.allowed or d.verdict != egress_gateway.ALLOW:
+        raise httpx.RequestError(f"對外連線閘道擋下：{d.reason or d.category}", request=request)
+
+
+def _new_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=10.0, follow_redirects=True,
+                             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                             event_hooks={"request": [_egress_hook]})
+
+
 async def _page_text(client: httpx.AsyncClient, url: str, limit: int = 600_000) -> str:
+    if urllib.parse.urlparse(url or "").scheme not in ("http", "https"):
+        return ""
     try:
         r = await client.get(url)
         if r.status_code >= 400:
@@ -285,8 +303,7 @@ async def discover(key: str, name_hint: str = "", call_llm: Optional[LlmFn] = No
 
     own_client = client is None
     if own_client:
-        client = httpx.AsyncClient(timeout=10.0, follow_redirects=True,
-                                   headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+        client = _new_client()
     try:
         per_query = [await _search(client, q) for q in queries]
         results: List[Dict[str, str]] = []

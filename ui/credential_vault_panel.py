@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-設定 → 🔑 帳密庫：管理加密帳密，每一筆獨立設定 AI 能不能使用。
+設定 → 🔐 個人資訊：管理加密的個人資料、信用卡、帳號密碼與證件號碼，每一筆獨立設定 AI 能不能使用。
 
 - 內容存在使用者資料夾的加密檔（Windows DPAPI），按「儲存」當下就寫入，不經過 settings.json。
 - AI 權限：禁止／每次使用前問我／AI 可自行使用；信用卡最高只能「每次使用前問我」並且每次都要 PIN。
@@ -11,13 +11,15 @@ from typing import Any, Dict, List, Optional
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from core import credential_vault as cv
 
 _HINT_STYLE = "color: #94a3b8; font-size: 12px; font-weight: 400;"
+# 預設就顯示的常用欄位；其餘收在「更多欄位」裡，表單不會太長（有填值的會自動展開）
+PRIMARY_FIELDS = {"profile": ("full_name", "mobile", "email", "address")}
 
 
 class CredentialEditDialog(QDialog):
@@ -26,15 +28,19 @@ class CredentialEditDialog(QDialog):
     def __init__(self, parent=None, entry: Optional[Dict[str, Any]] = None):
         super().__init__(parent)
         self.entry = entry
-        self.setWindowTitle("編輯帳密" if entry else "新增帳密")
-        self.setMinimumWidth(460)
+        self.setWindowTitle("編輯個人資訊" if entry else "新增個人資訊")
+        self.setMinimumWidth(640)
         self._field_inputs: Dict[str, QLineEdit] = {}
+        self._fields_inner: Optional[QWidget] = None
 
         lay = QVBoxLayout(self)
         form = QFormLayout()
         self.combo_kind = QComboBox()
-        for k, meta in cv.KINDS.items():
-            self.combo_kind.addItem(meta["label"], k)
+        kinds = cv.creatable_kinds()
+        if entry and entry.get("kind") in cv.LEGACY_KINDS:
+            kinds.append(entry["kind"])  # 舊資料照樣能開
+        for k in kinds:
+            self.combo_kind.addItem(cv.KINDS[k]["label"], k)
         if entry:
             self.combo_kind.setCurrentIndex(max(0, self.combo_kind.findData(entry.get("kind"))))
             self.combo_kind.setEnabled(False)  # 類型建立後不改，避免欄位對不上
@@ -47,8 +53,8 @@ class CredentialEditDialog(QDialog):
         lay.addLayout(form)
 
         self.fields_host = QWidget()
-        self.fields_form = QFormLayout(self.fields_host)
-        self.fields_form.setContentsMargins(0, 0, 0, 0)
+        self.fields_host_lay = QVBoxLayout(self.fields_host)
+        self.fields_host_lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.fields_host)
 
         form2 = QFormLayout()
@@ -75,36 +81,96 @@ class CredentialEditDialog(QDialog):
     def kind(self) -> str:
         return str(self.combo_kind.currentData() or "login")
 
+    def _make_edit(self, value: str, secret: bool):
+        edit = QLineEdit(value)
+        if not secret:
+            return edit, edit
+        edit.setEchoMode(QLineEdit.Password)
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(edit, stretch=1)
+        eye = QToolButton()
+        eye.setText("👁")
+        eye.setCheckable(True)
+        eye.setToolTip("顯示／隱藏")
+        eye.toggled.connect(lambda on, e=edit: e.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
+        h.addWidget(eye)
+        return edit, row
+
     def _rebuild_fields(self):
-        while self.fields_form.rowCount():
-            self.fields_form.removeRow(0)
+        if self._fields_inner is not None:
+            self.fields_host_lay.removeWidget(self._fields_inner)
+            self._fields_inner.deleteLater()
         self._field_inputs.clear()
         values = (self.entry or {}).get("fields") or {}
+        primary_keys = PRIMARY_FIELDS.get(self.kind())
+        main_items, more_items, more_has_value = [], [], False
         for key, label, secret in cv.field_defs(self.kind()):
-            edit = QLineEdit(str(values.get(key, "")))
-            if secret:
-                edit.setEchoMode(QLineEdit.Password)
-                row = QWidget()
-                h = QHBoxLayout(row)
-                h.setContentsMargins(0, 0, 0, 0)
-                h.addWidget(edit, stretch=1)
-                eye = QToolButton()
-                eye.setText("👁")
-                eye.setCheckable(True)
-                eye.setToolTip("顯示／隱藏")
-                eye.toggled.connect(lambda on, e=edit: e.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
-                h.addWidget(eye)
-                self.fields_form.addRow(label, row)
-            else:
-                self.fields_form.addRow(label, edit)
+            if cv.is_legacy_field(self.kind(), key) and not values.get(key):
+                continue  # 舊欄位只在舊資料有值時顯示
+            edit, widget = self._make_edit(str(values.get(key, "")), secret)
             self._field_inputs[key] = edit
+            if primary_keys is None or key in primary_keys:
+                main_items.append((label, widget))
+            else:
+                more_items.append((label, widget))
+                more_has_value = more_has_value or bool(values.get(key))
+        # 同一個表格兩欄並排（標籤＋輸入框 × 2），常用欄位在上、「更多欄位」可收合，欄寬上下對齊
+        inner = QWidget()
+        g = QGridLayout(inner)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(6)
+        g.setColumnStretch(1, 1)
+        g.setColumnStretch(3, 1)
+
+        def _place(items, start_row):
+            placed = []
+            for i, (label, widget) in enumerate(items):
+                r, c = divmod(i, 2)
+                lbl = QLabel(label)
+                g.addWidget(lbl, start_row + r, c * 2)
+                g.addWidget(widget, start_row + r, c * 2 + 1)
+                placed += [lbl, widget]
+            return start_row + (len(items) + 1) // 2
+
+        row = _place(main_items, 0)
+        if more_items:
+            toggle = QToolButton()
+            toggle.setCheckable(True)
+            g.addWidget(toggle, row, 0, 1, 4, alignment=Qt.AlignLeft)
+            first_more = g.count()
+            _place(more_items, row + 1)
+            more_widgets = [g.itemAt(i).widget() for i in range(first_more, g.count())]
+            names = "、".join(lbl.split("（")[0] for lbl, _w in more_items[:4])
+
+            def _set(on, t=toggle, ws=more_widgets, n=names, cnt=len(more_items)):
+                for w in ws:
+                    w.setVisible(on)
+                t.setText("▾ 收合更多欄位" if on else f"▸ 更多欄位（{n}…共 {cnt} 項，選填）")
+                self.adjustSize()
+            toggle.toggled.connect(_set)
+            toggle.setChecked(more_has_value)
+            _set(more_has_value)
+        self.fields_host_lay.addWidget(inner)
+        self._fields_inner = inner
         current = (self.entry or {}).get("ai_policy") or cv.DEFAULT_POLICY.get(self.kind(), "ask")
         self.combo_policy.clear()
         for p in cv.allowed_policies(self.kind()):
             self.combo_policy.addItem(cv.POLICY_LABELS[p], p)
         self.combo_policy.setCurrentIndex(max(0, self.combo_policy.findData(cv.clamp_policy(self.kind(), current))))
+        self.lbl_policy_hint.setToolTip("")
         if self.kind() in cv.PIN_REQUIRED_KINDS:
             self.lbl_policy_hint.setText("💳 信用卡最高只能設為「每次使用前問我」，而且每次都要輸入 PIN 才會放行（AI 不能自行付款）。")
+        elif self.kind() in cv.READABLE_KINDS:
+            self.lbl_policy_hint.setText(
+                "👤 AI 經您同意後可讀取這些資料來填表、訂位，內容會傳給模型服務商（本機模型除外）。"
+                "所有欄位都是選填。（滑鼠移到這裡看完整說明）")
+            self.lbl_policy_hint.setToolTip(
+                "個人基本資料是給 AI 填表、訂位、填收件人、寫信署名用的：AI 經您同意後可以讀到內容，"
+                "內容會傳給您使用的模型服務商（本機模型則不會離開電腦）。\n「每次使用前問我」會在每次讀取前列出要讀哪些欄位和用途；"
+                "「AI 可自行使用」則不再詢問。\n身分證字號、密碼、信用卡請放在其他類型，AI 只能代填、看不到。")
         else:
             self.lbl_policy_hint.setText(
                 "「AI 可自行使用」只在目標的網址網域或執行檔符合上面的「適用網站或程式」時才不問；"
@@ -121,13 +187,13 @@ class CredentialEditDialog(QDialog):
 
     def _on_save(self):
         if not self.input_label.text().strip():
-            QMessageBox.warning(self, "帳密庫", "請輸入名稱。")
+            QMessageBox.warning(self, "個人資訊", "請輸入名稱。")
             return
         self.accept()
 
 
 class CredentialVaultPanel(QWidget):
-    """設定頁裡的「🔑 帳密庫」頁簽。"""
+    """設定頁裡的「🔐 個人資訊」頁簽。"""
 
     COLS = ["名稱", "類型", "AI 使用權限", "適用網站或程式", "上次使用"]
 
@@ -140,11 +206,13 @@ class CredentialVaultPanel(QWidget):
         lay.setContentsMargins(14, 14, 14, 14)
         lay.setSpacing(10)
         hint = QLabel(
-            "敏感的帳號密碼、信用卡、API 金鑰與身分資料存在<b>主程式以外的使用者資料夾</b>，並用 Windows 加密"
+            "個人基本資料、信用卡、帳號密碼與證件號碼存在<b>主程式以外的使用者資料夾</b>，並用 Windows 加密"
             "（只有這台電腦的這個 Windows 帳號打得開）。<br>"
             "• 每一筆都可以<b>單獨設定 AI 能不能使用</b>：🚫 禁止（AI 不會知道它存在）／❓ 每次使用前問我／✅ AI 可自行使用。<br>"
-            "• AI <b>永遠看不到實際內容</b>，需要時由程式直接填進輸入框。信用卡最高只能「每次使用前問我」，並且每次都要輸入 PIN。<br>"
-            "• 這裡的權限不受輸入框執行模式（含 Turbo）影響；「📱 應用程式」裡關閉的程式也不能填。"
+            "• AI <b>看不到實際內容</b>，需要時由程式直接填進輸入框。信用卡最高只能「每次使用前問我」，並且每次都要輸入 PIN。<br>"
+            "• 例外：<b>👤 個人基本資料</b>（姓名、電話、Email、地址…）是給 AI 填表用的，經您同意後 AI 可以讀到內容。<br>"
+            "• 這裡的權限不受輸入框執行模式（含 Turbo）影響；「📱 應用程式」裡關閉的程式也不能填。<br>"
+            "• 模型用的 API 金鑰請到「設定 → API」設定，這裡不重複存放。"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet(_HINT_STYLE)
@@ -156,7 +224,7 @@ class CredentialVaultPanel(QWidget):
         lay.addWidget(self.lbl_path)
 
         row = QHBoxLayout()
-        self.btn_add = QPushButton("➕ 新增")
+        self.btn_add = QPushButton("➕ 新增（基本資料／信用卡／帳號密碼／證件…）")
         self.btn_add.setObjectName("primaryBtn")
         self.btn_add.clicked.connect(self._on_add)
         self.btn_edit = QPushButton("✏️ 編輯")
@@ -199,7 +267,7 @@ class CredentialVaultPanel(QWidget):
             self._entries = self.vault.list_entries()
         except cv.VaultError as e:
             self._entries = []
-            self.lbl_status.setText(f"⚠️ 帳密庫無法開啟：{e}")
+            self.lbl_status.setText(f"⚠️ 個人資訊無法開啟：{e}")
             for b in (self.btn_add, self.btn_edit, self.btn_delete):
                 b.setEnabled(False)
             self.table.setRowCount(0)
@@ -219,7 +287,10 @@ class CredentialVaultPanel(QWidget):
             if e.get("use_count"):
                 used += f"（共 {e['use_count']} 次）"
             self.table.setItem(r, 4, QTableWidgetItem(used))
-        self.lbl_status.setText(f"共 {len(self._entries)} 筆。" if self._entries else "還沒有任何資料，按「➕ 新增」開始。")
+        kinds = "、".join(cv.KINDS[k]["label"] for k in cv.creatable_kinds())
+        self.lbl_status.setText(
+            f"共 {len(self._entries)} 筆。" if self._entries
+            else f"還沒有任何資料。按「➕ 新增」後，在「類型」下拉選單選擇要存的種類：{kinds}。")
 
     def _selected_id(self) -> Optional[str]:
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
@@ -233,7 +304,7 @@ class CredentialVaultPanel(QWidget):
             applied = self.vault.set_policy(entry_id, str(combo.currentData()))
             self.lbl_status.setText(f"✅ 已更新 AI 使用權限：{cv.POLICY_LABELS[applied]}")
         except cv.VaultError as e:
-            QMessageBox.warning(self, "帳密庫", str(e))
+            QMessageBox.warning(self, "個人資訊", str(e))
             self.refresh()
 
     def _on_add(self):
@@ -244,19 +315,19 @@ class CredentialVaultPanel(QWidget):
         try:
             self.vault.add_entry(v["kind"], v["label"], v["fields"], v["ai_policy"], v["allowed_targets"])
         except cv.VaultError as e:
-            QMessageBox.warning(self, "帳密庫", str(e))
+            QMessageBox.warning(self, "個人資訊", str(e))
             return
         self.refresh()
 
     def _on_edit(self):
         eid = self._selected_id()
         if not eid:
-            QMessageBox.information(self, "帳密庫", "請先選一筆資料。")
+            QMessageBox.information(self, "個人資訊", "請先選一筆資料。")
             return
         try:
             entry = self.vault.get_entry(eid)
         except cv.VaultError as e:
-            QMessageBox.warning(self, "帳密庫", str(e))
+            QMessageBox.warning(self, "個人資訊", str(e))
             return
         if entry is None:
             self.refresh()
@@ -269,14 +340,14 @@ class CredentialVaultPanel(QWidget):
             self.vault.update_entry(eid, label=v["label"], fields=v["fields"], ai_policy=v["ai_policy"],
                                     allowed_targets=v["allowed_targets"])
         except cv.VaultError as e:
-            QMessageBox.warning(self, "帳密庫", str(e))
+            QMessageBox.warning(self, "個人資訊", str(e))
             return
         self.refresh()
 
     def _on_delete(self):
         eid = self._selected_id()
         if not eid:
-            QMessageBox.information(self, "帳密庫", "請先選一筆資料。")
+            QMessageBox.information(self, "個人資訊", "請先選一筆資料。")
             return
         label = next((e["label"] for e in self._entries if e["id"] == eid), "")
         ans = QMessageBox.question(self, "刪除帳密", f"確定要永久刪除「{label}」嗎？刪除後無法復原。",
@@ -286,5 +357,5 @@ class CredentialVaultPanel(QWidget):
         try:
             self.vault.delete_entry(eid)
         except cv.VaultError as e:
-            QMessageBox.warning(self, "帳密庫", str(e))
+            QMessageBox.warning(self, "個人資訊", str(e))
         self.refresh()

@@ -13,7 +13,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Syntra Windows 安裝嚮導")]
 [assembly: AssemblyProduct("Syntra Agent")]
 [assembly: AssemblyDescription("Syntra Agent MIT 開源多代理桌面協作平台安裝程式")]
-[assembly: AssemblyVersion("2.5.1.0")]
+[assembly: AssemblyVersion("1.0.0.0")]
 
 internal class ModernWizardForm : Form
 {
@@ -37,6 +37,9 @@ internal class ModernWizardForm : Form
     private ProgressBar progressBar;
     private Label lblStatus;
     private CheckBox chkLaunchNow;
+    private CheckBox chkAgreeTerms;
+    private bool optAgreeTerms = false;
+    private const string SITE_URL = "https://syntraagent.keli260530.workers.dev";
 
     private string installPath;
     private bool optDesktopShortcut = true;
@@ -54,8 +57,8 @@ internal class ModernWizardForm : Form
 
     private void InitializeComponents()
     {
-        this.Text = "Syntra Agent 安裝程式 (v2.5.1 · MIT)";
-        this.Size = new Size(600, 470);
+        this.Text = "Syntra Agent 安裝程式 (V1.000 · MIT)";
+        this.Size = new Size(600, 540);
         this.StartPosition = FormStartPosition.CenterScreen;
         this.FormBorderStyle = FormBorderStyle.FixedDialog;
         this.MaximizeBox = false;
@@ -304,7 +307,7 @@ internal class ModernWizardForm : Form
 
             chkStartMenuAndUninstall = new CheckBox
             {
-                Text = "建立開始功能表捷徑，並註冊至 Windows「應用程式」解除安裝清單",
+                Text = "建立開始功能表捷徑（含「解除安裝 Syntra」）",
                 Checked = optStartMenuAndUninstall,
                 Location = new Point(24, 212),
                 AutoSize = true,
@@ -330,6 +333,39 @@ internal class ModernWizardForm : Form
             contentPanel.Controls.Add(chkDesktopShortcut);
             contentPanel.Controls.Add(chkStartMenuAndUninstall);
             contentPanel.Controls.Add(chkAutoStart);
+
+            // 同意條款：預設不勾，沒勾不能下一步
+            chkAgreeTerms = new CheckBox
+            {
+                Text = "我已年滿 13 歲（未成年者已取得家長或監護人同意），並已閱讀且同意服務條款與隱私權政策",
+                Checked = optAgreeTerms,
+                Location = new Point(24, 284),
+                Size = new Size(530, 40),
+                ForeColor = Color.White,
+                AccessibleName = "同意服務條款與隱私權政策"
+            };
+            chkAgreeTerms.CheckedChanged += (s, e) => { optAgreeTerms = chkAgreeTerms.Checked; btnNext.Enabled = optAgreeTerms; };
+
+            LinkLabel lnkLegal = new LinkLabel
+            {
+                Text = "閱讀：服務條款　隱私權政策　退款政策",
+                Location = new Point(24, 328),
+                AutoSize = true,
+                LinkColor = Color.FromArgb(125, 211, 252),
+                ActiveLinkColor = Color.FromArgb(186, 230, 253),
+                VisitedLinkColor = Color.FromArgb(196, 181, 253)
+            };
+            lnkLegal.Links.Clear();
+            lnkLegal.Links.Add(3, 4, SITE_URL + "/terms.html");
+            lnkLegal.Links.Add(8, 5, SITE_URL + "/privacy.html");
+            lnkLegal.Links.Add(14, 4, SITE_URL + "/refund.html");
+            lnkLegal.LinkClicked += (s, e) =>
+            {
+                try { Process.Start(new ProcessStartInfo((string)e.Link.LinkData) { UseShellExecute = true }); } catch { }
+            };
+            contentPanel.Controls.Add(chkAgreeTerms);
+            contentPanel.Controls.Add(lnkLegal);
+            btnNext.Enabled = optAgreeTerms;
         }
         else if (step == 1)
         {
@@ -453,7 +489,7 @@ internal class ModernWizardForm : Form
                 Text = "🎉 安裝成功！\n\n" +
                        "• 安裝目錄：" + installPath + "\n" +
                        "• 桌面捷徑：" + (optDesktopShortcut ? "已建立單一「Syntra」圖示" : "未建立（依您的選擇）") + "\n" +
-                       "• 解除安裝：可於 Windows「設定 → 應用程式」或執行目錄內 Uninstall.bat 乾淨移除",
+                       "• 解除安裝：可於 Windows「設定 → 應用程式」或執行安裝目錄內的 Uninstall.exe 乾淨移除",
                 Location = new Point(24, 28),
                 Size = new Size(524, 120),
                 ForeColor = Color.White
@@ -478,6 +514,11 @@ internal class ModernWizardForm : Form
     {
         if (currentStep == 0)
         {
+            if (!optAgreeTerms)
+            {
+                MessageBox.Show(this, "請先閱讀並勾選同意服務條款與隱私權政策。", "需要同意條款", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             string err;
             if (!ValidateInstallTarget(out err))
             {
@@ -514,6 +555,10 @@ internal class ModernWizardForm : Form
             UpdateProgress("正在寫入安裝組態...", 85);
             Installer.SaveConfiguration(installPath, optLicenseKey);
 
+            // 不論有沒有勾開始功能表，一律註冊解除安裝（有安裝就要能卸乾淨）
+            UpdateProgress("正在註冊解除安裝資訊...", 88);
+            Installer.CreateUninstallerAndRegister(installPath);
+
             if (optDesktopShortcut)
             {
                 UpdateProgress("正在桌面建立單一「Syntra」捷徑...", 90);
@@ -524,11 +569,13 @@ internal class ModernWizardForm : Form
 
             if (optStartMenuAndUninstall)
             {
-                UpdateProgress("正在建立開始功能表捷徑與註冊解除安裝資訊...", 94);
+                UpdateProgress("正在建立開始功能表捷徑...", 94);
                 string smDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Syntra");
                 Directory.CreateDirectory(smDir);
                 Installer.CreateShortcut(Path.Combine(smDir, "Syntra.lnk"), installPath);
-                Installer.CreateUninstallerAndRegister(installPath);
+                string unExe = Path.Combine(installPath, "Uninstall.exe");
+                if (File.Exists(unExe))
+                    Installer.CreateShortcut(Path.Combine(smDir, "解除安裝 Syntra.lnk"), installPath, unExe, "解除安裝 Syntra Agent");
             }
 
             if (optAutoStart)
@@ -627,6 +674,9 @@ internal static class Installer
         if (resourceName == null) throw new InvalidOperationException("安裝程式內找不到程式封包");
 
         string root = Path.GetFullPath(installPath).TrimEnd('\\') + "\\";
+        // 記錄安裝放進去的最上層項目，解除安裝時（安裝在非專用資料夾）只刪這些
+        var topLevel = new List<string>();
+        bool dataExisted = Directory.Exists(Path.Combine(root, "data"));
         using (Stream stream = asm.GetManifestResourceStream(resourceName))
         using (ZipArchive zip = new ZipArchive(stream, ZipArchiveMode.Read))
         {
@@ -637,6 +687,8 @@ internal static class Installer
                 string rel = entry.FullName.Replace('\\', '/');
                 string target = Path.GetFullPath(Path.Combine(root, rel));
                 if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
+                string top = rel.Split('/')[0];
+                if (top.Length > 0 && !topLevel.Contains(top)) topLevel.Add(top);
                 if (rel.EndsWith("/")) { Directory.CreateDirectory(target); continue; }
                 if (Array.IndexOf(KeepIfExists, rel) >= 0 && File.Exists(target)) continue;
                 Directory.CreateDirectory(Path.GetDirectoryName(target));
@@ -644,6 +696,25 @@ internal static class Installer
                 if (progress != null && (done % 200 == 0 || done == total)) progress(done, total);
             }
         }
+        WriteManifest(root, topLevel, dataExisted);
+    }
+
+    private static void WriteManifest(string root, List<string> topLevel, bool dataExisted)
+    {
+        try
+        {
+            string mf = Path.Combine(root, "install_manifest.txt");
+            var names = new List<string>();
+            if (File.Exists(mf))   // 升級安裝：保留舊清單的項目
+                foreach (string l in File.ReadAllLines(mf, Encoding.UTF8))
+                    if (l.Trim().Length > 0 && !l.StartsWith("#") && !names.Contains(l.Trim())) names.Add(l.Trim());
+            foreach (string t in topLevel) if (!names.Contains(t)) names.Add(t);
+            if (!dataExisted && !names.Contains("data")) names.Add("data");
+            foreach (string t in new[] { "Uninstall.bat", "install_manifest.txt" }) if (!names.Contains(t)) names.Add(t);
+            File.WriteAllText(mf, "# Syntra 安裝時放進這個資料夾的項目（解除安裝程式依此清除，請勿編輯）\r\n" +
+                string.Join("\r\n", names.ToArray()) + "\r\n", new UTF8Encoding(false));
+        }
+        catch { }
     }
 
     public static void SaveConfiguration(string installPath, string licenseKey)
@@ -654,7 +725,7 @@ internal static class Installer
             Directory.CreateDirectory(configDir);
             string configFile = Path.Combine(configDir, "install_config.json");
             string safeKey = (licenseKey ?? "").Replace("\\", "").Replace("\"", "");
-            string json = "{\r\n  \"install_version\": \"2.5.1\",\r\n  \"edition\": \"mit-core\",\r\n  \"license_token\": \"" + safeKey + "\"\r\n}\r\n";
+            string json = "{\r\n  \"install_version\": \"1.0.0\",\r\n  \"edition\": \"mit-core\",\r\n  \"license_token\": \"" + safeKey + "\"\r\n}\r\n";
             File.WriteAllText(configFile, json, Encoding.UTF8);
         }
         catch { }
@@ -662,9 +733,13 @@ internal static class Installer
 
     public static void CreateShortcut(string shortcutPath, string installPath)
     {
+        CreateShortcut(shortcutPath, installPath, Path.Combine(installPath, "Syntra.exe"), "Syntra · Windows 多代理桌面協作平台");
+    }
+
+    public static void CreateShortcut(string shortcutPath, string installPath, string targetExe, string description)
+    {
         try
         {
-            string targetExe = Path.Combine(installPath, "Syntra.exe");
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
             if (shellType != null)
             {
@@ -672,7 +747,7 @@ internal static class Installer
                 dynamic shortcut = shell.CreateShortcut(shortcutPath);
                 shortcut.TargetPath = targetExe;
                 shortcut.WorkingDirectory = installPath;
-                shortcut.Description = "Syntra · Windows 多代理桌面協作平台";
+                shortcut.Description = description;
                 string iconPath = Path.Combine(installPath, "assets", "syntra_icon.ico");
                 shortcut.IconLocation = File.Exists(iconPath) ? iconPath : targetExe;
                 shortcut.Save();
@@ -701,24 +776,14 @@ internal static class Installer
     {
         try
         {
+            // Uninstall.exe 隨程式封包一起安裝；Uninstall.bat 只是給習慣用批次檔的人（與舊版說明）的入口
+            string uninstallExe = Path.Combine(installPath, "Uninstall.exe");
             string uninstallBat = Path.Combine(installPath, "Uninstall.bat");
-            string desktopLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Syntra.lnk");
-            string startMenuDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Syntra");
-            string script =
+            File.WriteAllText(uninstallBat,
                 "@echo off\r\n" +
-                "chcp 65001 >nul\r\n" +
-                "title 解除安裝 Syntra Agent\r\n" +
-                "echo 正在停止執行中的 Syntra...\r\n" +
-                "taskkill /F /IM Syntra.exe >nul 2>&1\r\n" +
-                "timeout /t 1 /nobreak >nul\r\n" +
-                "del /f /q \"" + desktopLnk + "\" >nul 2>&1\r\n" +
-                "rmdir /s /q \"" + startMenuDir + "\" >nul 2>&1\r\n" +
-                "reg delete \"HKCU\\" + RUN_REG_KEY + "\" /v \"SyntraHub\" /f >nul 2>&1\r\n" +
-                "reg delete \"HKCU\\" + UNINSTALL_REG_KEY + "\" /f >nul 2>&1\r\n" +
-                "echo Syntra 已移除捷徑與登錄項目，正在清理安裝目錄...\r\n" +
-                "start \"\" /min cmd /c \"timeout /t 2 /nobreak >nul & rmdir /s /q \\\"" + installPath + "\\\"\"\r\n" +
-                "exit /b 0\r\n";
-            File.WriteAllText(uninstallBat, script, new UTF8Encoding(false));
+                "rem 解除安裝 Syntra Agent（實際工作由同資料夾的 Uninstall.exe 執行）\r\n" +
+                "start \"\" \"%~dp0Uninstall.exe\" %*\r\n", new UTF8Encoding(false));
+            if (!File.Exists(uninstallExe)) return;
 
             using (RegistryKey key = Registry.CurrentUser.CreateSubKey(UNINSTALL_REG_KEY))
             {
@@ -729,10 +794,20 @@ internal static class Installer
                     key.SetValue("DisplayVersion", "2.5.1");
                     key.SetValue("Publisher", "Syntra Contributors (MIT)");
                     key.SetValue("InstallLocation", installPath);
+                    key.SetValue("InstallDate", DateTime.Now.ToString("yyyyMMdd"));
                     key.SetValue("DisplayIcon", File.Exists(iconPath) ? iconPath : Path.Combine(installPath, "Syntra.exe"));
-                    key.SetValue("UninstallString", "cmd.exe /c \"\"" + uninstallBat + "\"\"");
+                    key.SetValue("UninstallString", "\"" + uninstallExe + "\"");
+                    key.SetValue("QuietUninstallString", "\"" + uninstallExe + "\" /S");
                     key.SetValue("NoModify", 1, RegistryValueKind.DWord);
                     key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                    try
+                    {
+                        long bytes = 0;
+                        foreach (string f in Directory.GetFiles(installPath, "*", SearchOption.AllDirectories))
+                            bytes += new FileInfo(f).Length;
+                        key.SetValue("EstimatedSize", (int)(bytes / 1024), RegistryValueKind.DWord);
+                    }
+                    catch { }
                 }
             }
         }
@@ -745,12 +820,14 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        // 靜默安裝：Syntra_Setup.exe /S [/D=安裝路徑]（給測試與企業部署用）
-        bool silent = false;
+        // 靜默安裝：Syntra_Setup.exe /S [/D=安裝路徑] [/NOREG]（給測試與企業部署用）
+        // /NOREG：不寫入 Windows「應用程式」清單（自動化測試用，避免蓋掉本機真正的安裝紀錄）
+        bool silent = false, noReg = false;
         string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Syntra");
         foreach (string a in args)
         {
             if (a.Equals("/S", StringComparison.OrdinalIgnoreCase)) silent = true;
+            else if (a.Equals("/NOREG", StringComparison.OrdinalIgnoreCase)) noReg = true;
             else if (a.StartsWith("/D=", StringComparison.OrdinalIgnoreCase)) dir = a.Substring(3).Trim('"');
         }
         if (silent)
@@ -761,6 +838,7 @@ internal static class Program
                 Directory.CreateDirectory(dir);
                 Installer.ExtractPayload(dir, null);
                 Installer.SaveConfiguration(dir, "");
+                if (!noReg) Installer.CreateUninstallerAndRegister(dir);
                 return 0;
             }
             catch (Exception ex)
